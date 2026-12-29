@@ -1,0 +1,19 @@
+# 生成的订阅配置与报告（包含个人订阅链接与节点信息，严禁提交）
+PureIP_Aggregate.yaml
+purity_report.csv
+last_run.log
+endpoints.json
+providers/
+*.bak
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 系统与编辑器
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
