@@ -488,6 +488,7 @@ class StudioController:
         self.clients = detect_proxy_clients()
         self.selected_client_id = "auto"
 
+        self.snapshot_path = os.path.join(APP_DIR, "last_scan_snapshot.json")
         self.state = {
             "phase": "idle",
             "status_text": "就绪 · 点击右上角「开始筛选」启动全自动纯净度实测",
@@ -495,12 +496,61 @@ class StudioController:
             "done": 0,
             "passed": 0,
             "failed": 0,
+            "saved_at": "",
             "active_client": self.resolve_active_client(),
             "output_yaml": os.path.join(APP_DIR, "PureIP_Aggregate.yaml"),
             "output_csv": os.path.join(APP_DIR, "purity_report.csv"),
             "import_result": None,
             "results": [],
         }
+        self._load_snapshot()
+
+    def _save_snapshot(self):
+        try:
+            with self.lock:
+                results = list(self.state.get("results", []))
+                if not results:
+                    return
+                ts = time.strftime("%Y-%m-%d %H:%M")
+                self.state["saved_at"] = ts
+                payload = {
+                    "saved_at": ts,
+                    "total": self.state.get("total", len(results)),
+                    "done": self.state.get("done", len(results)),
+                    "passed": self.state.get("passed", 0),
+                    "failed": self.state.get("failed", 0),
+                    "status_text": self.state.get("status_text", ""),
+                    "results": results,
+                }
+            with open(self.snapshot_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False)
+        except Exception:
+            pass
+
+    def _load_snapshot(self):
+        if not os.path.isfile(self.snapshot_path):
+            return
+        try:
+            with open(self.snapshot_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            results = data.get("results") or []
+            if not isinstance(results, list) or not results:
+                return
+            saved_at = str(data.get("saved_at", ""))
+            passed = sum(1 for r in results if r.get("passed"))
+            total = int(data.get("total") or len(results))
+            self.state.update({
+                "phase": "idle",
+                "saved_at": saved_at,
+                "total": max(total, len(results)),
+                "done": len(results),
+                "passed": passed,
+                "failed": len(results) - passed,
+                "results": results,
+                "status_text": f"已恢复上次快照（{saved_at} · {passed}/{len(results)} 纯净）· 点击右上角「开始筛选」刷新",
+            })
+        except Exception:
+            pass
 
     def resolve_active_client(self) -> dict:
         if self.selected_client_id == "auto":
@@ -563,6 +613,18 @@ class StudioController:
             for q in dead:
                 self.subscribers.remove(q)
 
+    def list_active_subs(self) -> list:
+        with self.lock:
+            active = self.resolve_active_client()
+        data_dir = active.get("data_dir", "") if isinstance(active, dict) else ""
+        if not data_dir or not os.path.isdir(data_dir):
+            return []
+        try:
+            subs = _extract_subs_from_generic_client(data_dir)
+            return [{"name": s.get("name", ""), "type": s.get("type", "remote")} for s in subs if s.get("name")]
+        except Exception:
+            return []
+
     def start_scan(self, params: dict) -> tuple:
         with self.lock:
             if self.running:
@@ -571,6 +633,7 @@ class StudioController:
             self.cancel_event.clear()
             self.clients = detect_proxy_clients(self.custom_dir)
             active_client = self.resolve_active_client()
+            self.last_scan_params = dict(params)
             self.state.update({
                 "phase": "preparing",
                 "status_text": f"正在准备 {active_client['name']} 环境...",
@@ -588,6 +651,291 @@ class StudioController:
         t = threading.Thread(target=self._run_scan_worker, args=(params, active_client), daemon=True)
         t.start()
         return True, "started"
+
+    def start_retry_scan(self, targets: list, override_params: dict = None) -> tuple:
+        clean_targets = []
+        seen = set()
+        for it in (targets or []):
+            sub = str(it.get("sub") or "").strip()
+            node = str(it.get("node") or "").strip()
+            if sub and node and (sub, node) not in seen:
+                seen.add((sub, node))
+                clean_targets.append((sub, node))
+        if not clean_targets:
+            return False, "没有可复测的目标节点"
+
+        with self.lock:
+            if self.running:
+                return False, "扫描正在进行中，请稍候"
+            self.running = True
+            self.cancel_event.clear()
+            self.clients = detect_proxy_clients(self.custom_dir)
+            active_client = self.resolve_active_client()
+            base_params = dict(getattr(self, "last_scan_params", {}) or {})
+            if override_params:
+                for k in ("mode", "max_risk", "max_delay", "workers", "auto_import"):
+                    if k in override_params and override_params[k] is not None:
+                        base_params[k] = override_params[k]
+            self.state["phase"] = "preparing"
+            self.state["status_text"] = f"正在准备复测 {len(clean_targets)} 个目标节点..."
+            self.state["active_client"] = active_client
+
+        self.broadcast("retry_start", {"count": len(clean_targets)})
+        t = threading.Thread(
+            target=self._run_retry_worker,
+            args=(base_params, active_client, clean_targets),
+            daemon=True,
+        )
+        t.start()
+        return True, "started"
+
+    def _run_retry_worker(self, params: dict, client_info: dict, targets: list):
+        mihomo_proc = None
+        temp_dir = None
+        try:
+            mode = params.get("mode", "standard")
+            max_risk = float(params.get("max_risk", 0.01))
+            max_delay = int(params.get("max_delay", 5000))
+            workers = max(1, min(16, int(params.get("workers", 8)), len(targets)))
+            auto_import = bool(params.get("auto_import", True))
+            data_dir = client_info.get("data_dir", "")
+
+            if not data_dir or not os.path.isdir(data_dir):
+                raise RuntimeError(f"未找到 {client_info.get('name', '代理客户端')} 的数据目录")
+
+            ns = argparse.Namespace(purity_api=None, fallback_api=None, delay_url=None)
+            primary_api, fallback_api, delay_url, _ = scanner.load_endpoints(APP_DIR, ns)
+            if not primary_api and BUNDLE_DIR != APP_DIR:
+                primary_api, fallback_api, delay_url, _ = scanner.load_endpoints(BUNDLE_DIR, ns)
+
+            all_subs = _extract_subs_from_generic_client(data_dir)
+            need_subs = {s for s, _ in targets}
+            subs = [s for s in all_subs if s.get("name") in need_subs]
+            if not subs:
+                raise RuntimeError("未找到待复测节点所属的订阅源")
+
+            mihomo_exe = find_mihomo_for_client(client_info)
+            if not mihomo_exe:
+                raise RuntimeError("未找到 Mihomo 内核可执行文件")
+
+            profiles_dir = os.path.join(data_dir, "profiles")
+            if not os.path.isdir(profiles_dir):
+                profiles_dir = data_dir
+
+            temp_dir = tempfile.mkdtemp(prefix="pureip_retry_")
+            api_port = 19098
+            secret = "pureip-studio-secret"
+            worker_ports = [18000 + i for i in range(workers)]
+
+            self._emit_status(f"正在拉起复测内核（{len(targets)} 个节点，{workers} 通道）...", "preparing")
+            cfg_yaml, prov_keys = scanner.build_temp_mihomo_config(
+                subs, profiles_dir, temp_dir, api_port, secret, worker_ports, delay_url
+            )
+            cfg_path = os.path.join(temp_dir, "config.yaml")
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                f.write(cfg_yaml)
+
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            mihomo_proc = subprocess.Popen(
+                [mihomo_exe, "-d", temp_dir, "-f", cfg_path],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=flags,
+            )
+
+            ready = False
+            for _ in range(45):
+                if self.cancel_event.is_set():
+                    raise InterruptedError("用户已停止复测")
+                if mihomo_proc.poll() is not None:
+                    raise RuntimeError("复测临时内核异常退出")
+                try:
+                    scanner.api_request(api_port, secret, "GET", "/version", timeout=2.0)
+                    ready = True
+                    break
+                except Exception:
+                    time.sleep(0.3)
+            if not ready:
+                raise RuntimeError("等待复测内核控制接口就绪超时")
+
+            target_set = set(targets)
+            retry_nodes = []
+            for key_name, sub_obj in prov_keys:
+                sub_name = sub_obj["name"]
+                prefix = f"[{sub_name}] "
+                q_key = urllib.parse.quote(key_name)
+                try:
+                    pdata = scanner.api_request(api_port, secret, "GET", f"/providers/proxies/{q_key}", timeout=10.0)
+                except Exception:
+                    continue
+                if not isinstance(pdata, dict):
+                    continue
+                for pr in pdata.get("proxies", []):
+                    pname = pr.get("name", "")
+                    orig_name = pname[len(prefix):] if pname.startswith(prefix) else pname
+                    if (sub_name, orig_name) in target_set:
+                        retry_nodes.append({
+                            "sub_key": key_name, "sub_name": sub_name,
+                            "name": pname, "orig_name": orig_name,
+                        })
+
+            if not retry_nodes:
+                raise RuntimeError("在当前订阅中未匹配到待复测节点（订阅可能已更新）")
+
+            self._emit_status(f"正在复测 {len(retry_nodes)} 个节点出口 IP 纯净度...", "scanning")
+            slot_q = queue.Queue()
+            for idx in range(workers):
+                slot_q.put(idx)
+
+            def _retry_one(node):
+                if self.cancel_event.is_set():
+                    return None
+                slot = slot_q.get()
+                try:
+                    if self.cancel_event.is_set():
+                        return None
+                    port = worker_ports[slot]
+                    group = f"W{slot}"
+                    self.broadcast("slot_start", {
+                        "slot": slot, "node": node["orig_name"],
+                        "sub": node["sub_name"], "delay": 0, "retest": True,
+                    })
+                    t0 = time.time()
+                    try:
+                        scanner.api_request(api_port, secret, "PUT", f"/proxies/{group}", body={"name": node["name"]}, timeout=5.0)
+                    except Exception:
+                        row = {
+                            "sub": node["sub_name"], "sub_key": node["sub_key"],
+                            "node": node["orig_name"], "orig_name": node["orig_name"],
+                            "delay": 0, "ip": "-", "country": "-", "isp": "-",
+                            "risk": "-", "passed": False, "reason": "内核切换失败",
+                        }
+                        self._upsert_row(slot, row)
+                        return row
+
+                    info = scanner.check_ip_purity_via_worker(port, primary_api, fallback_api, timeout=10.0)
+                    elapsed_ms = int((time.time() - t0) * 1000)
+                    if not info:
+                        row = {
+                            "sub": node["sub_name"], "sub_key": node["sub_key"],
+                            "node": node["orig_name"], "orig_name": node["orig_name"],
+                            "delay": elapsed_ms, "ip": "-", "country": "-", "isp": "-",
+                            "risk": "-", "passed": False, "reason": "出口探针超时",
+                        }
+                        self._upsert_row(slot, row)
+                        return row
+
+                    passed, reason = scanner.evaluate_purity(info, mode, max_risk)
+                    risk_val = info.get("risk_score", 0.0)
+                    row = {
+                        "sub": node["sub_name"], "sub_key": node["sub_key"],
+                        "node": node["orig_name"], "orig_name": node["orig_name"],
+                        "delay": elapsed_ms,
+                        "ip": info.get("ip", "-"),
+                        "country": info.get("country", "-"),
+                        "isp": info.get("isp") or info.get("org") or "-",
+                        "risk": f"{risk_val:.4f}" if isinstance(risk_val, (int, float)) else str(risk_val),
+                        "passed": passed,
+                        "reason": "纯净通过" if passed else reason,
+                    }
+                    self._upsert_row(slot, row)
+                    return row
+                finally:
+                    slot_q.put(slot)
+
+            retested = []
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                futs = [ex.submit(_retry_one, n) for n in retry_nodes]
+                for f in as_completed(futs):
+                    r = f.result()
+                    if r:
+                        retested.append(r)
+
+            with self.lock:
+                all_results = list(self.state["results"])
+                total_passed = sum(1 for x in all_results if x.get("passed"))
+                total_all = len(all_results)
+
+            # 更新报告与聚合配置
+            csv_path = os.path.join(APP_DIR, "purity_report.csv")
+            with open(csv_path, "w", encoding="utf-8-sig", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow(["订阅", "节点", "延迟(ms)", "出口IP", "国家", "ISP/组织", "风险分", "结论", "原因"])
+                for r in all_results:
+                    writer.writerow([
+                        r["sub"], r["node"], r["delay"], r["ip"], r["country"],
+                        r["isp"], r["risk"], "PASS" if r["passed"] else "FAIL", r["reason"]
+                    ])
+
+            yaml_path = os.path.join(APP_DIR, "PureIP_Aggregate.yaml")
+            import_res = None
+            passed_by_sub_all = {}
+            for r in all_results:
+                if r.get("passed"):
+                    passed_by_sub_all.setdefault(r["sub"], []).append(r.get("orig_name") or r["node"])
+
+            if total_passed > 0 and all_subs:
+                _, full_prov_keys = scanner.build_temp_mihomo_config(
+                    all_subs, profiles_dir, temp_dir, api_port, secret, worker_ports[:1], delay_url
+                )
+                scanner.generate_aggregate_yaml(yaml_path, full_prov_keys, passed_by_sub_all, delay_url)
+                if auto_import:
+                    import_res = import_or_update_for_client(yaml_path, client_info)
+
+            new_pass = sum(1 for x in retested if x.get("passed"))
+            final_msg = f"复测完成 · {len(retested)} 个节点中 {new_pass} 个转为纯净（累计 {total_passed}/{total_all}）"
+            self._emit_status(final_msg, "done")
+            self._save_snapshot()
+            self.broadcast("scan_done", {
+                "phase": "done", "passed": total_passed, "total": total_all,
+                "import_result": import_res, "output_yaml": yaml_path, "retest": True,
+            })
+        except InterruptedError:
+            self._emit_status("复测已停止", "cancelled")
+            self.broadcast("scan_done", {"phase": "cancelled", "import_result": None, "retest": True})
+        except Exception as e:
+            self._emit_status(f"复测失败：{e}", "error")
+            self.broadcast("scan_done", {"phase": "error", "error": str(e), "retest": True})
+        finally:
+            if mihomo_proc:
+                try:
+                    mihomo_proc.terminate()
+                    mihomo_proc.wait(timeout=3)
+                except Exception:
+                    try:
+                        mihomo_proc.kill()
+                    except Exception:
+                        pass
+            if temp_dir and os.path.isdir(temp_dir):
+                shutil.rmtree(temp_dir, ignore_errors=True)
+            with self.lock:
+                self.running = False
+
+    def _upsert_row(self, slot: int, row: dict):
+        with self.lock:
+            replaced = False
+            for idx, old in enumerate(self.state["results"]):
+                if old.get("sub") == row.get("sub") and old.get("node") == row.get("node"):
+                    if row.get("delay", 0) == 0 and old.get("delay", 0):
+                        row["delay"] = old["delay"]
+                    self.state["results"][idx] = row
+                    replaced = True
+                    break
+            if not replaced:
+                self.state["results"].append(row)
+            passed_cnt = sum(1 for x in self.state["results"] if x.get("passed"))
+            total_cnt = len(self.state["results"])
+            self.state["passed"] = passed_cnt
+            self.state["failed"] = total_cnt - passed_cnt
+            self.state["done"] = total_cnt
+            self.state["total"] = max(self.state["total"], total_cnt)
+            counts = {
+                "total": self.state["total"],
+                "done": self.state["done"],
+                "passed": self.state["passed"],
+                "failed": self.state["failed"],
+            }
+        self.broadcast("slot_result", {"slot": slot, "row": row, "counts": counts, "retest": True})
 
     def stop_scan(self):
         self.cancel_event.set()
@@ -621,8 +969,12 @@ class StudioController:
 
             self._emit_status(f"正在读取 {client_info['name']} 订阅配置...", "preparing")
             subs = _extract_subs_from_generic_client(data_dir)
+            selected_subs = params.get("selected_subs")
+            if isinstance(selected_subs, list) and len(selected_subs) > 0:
+                allow = set(str(x) for x in selected_subs)
+                subs = [s for s in subs if s.get("name") in allow]
             if not subs:
-                raise RuntimeError(f"在 {data_dir} 中未找到可检测的 Clash/Mihomo 订阅配置")
+                raise RuntimeError(f"在 {data_dir} 中未找到已勾选的可检测订阅配置")
 
             mihomo_exe = find_mihomo_for_client(client_info)
             if not mihomo_exe:
@@ -938,6 +1290,7 @@ class StudioController:
                 self.state["output_yaml"] = yaml_path
                 self.state["output_csv"] = csv_path
             self._emit_status(final_msg, "done")
+            self._save_snapshot()
             self.broadcast("scan_done", {
                 "phase": "done", "passed": total_passed, "total": total,
                 "import_result": import_res, "output_yaml": yaml_path,
@@ -982,7 +1335,7 @@ class StudioController:
 
 
 # =============================================================================
-# 3. PureIP Studio v3.0 — "Aether" 极致简约空间玻璃风界面
+# 3. PureIP Studio v4.8 — "Aether" 极致简约空间玻璃风界面
 # =============================================================================
 
 STUDIO_HTML = r"""<!DOCTYPE html>
@@ -990,7 +1343,7 @@ STUDIO_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>PureIP Studio</title>
+<title>PureIP Studio · v4.8</title>
 <style>
   :root, [data-theme="dark"] {
     --bg: #06080D;
@@ -1081,6 +1434,10 @@ STUDIO_HTML = r"""<!DOCTYPE html>
     padding: 14px 20px 18px;
     max-width: 1520px;
     margin: 0 auto;
+    transition: grid-template-rows 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .shell.stage-compact {
+    grid-template-rows: 54px 152px 1fr;
   }
 
   .glass {
@@ -1216,10 +1573,24 @@ STUDIO_HTML = r"""<!DOCTYPE html>
   /* ---- 2. 视觉主角：全球实时点阵世界地图遥测舞台（348px 固定高度，零抖动） ---- */
   .hero-stage {
     position: relative;
-    height: 348px;
+    height: 100%;
+    min-height: 152px;
     overflow: hidden;
     contain: strict;
   }
+  .stage-toggle-btn {
+    pointer-events: auto;
+    display: inline-flex; align-items: center; gap: 5px;
+    height: 24px; padding: 0 9px; border-radius: 99px;
+    border: 1px solid var(--hairline); background: var(--surface-elev);
+    color: var(--text-2); font-size: 10.5px; font-weight: 550; cursor: pointer;
+    transition: background 0.14s, color 0.14s, border-color 0.14s;
+    backdrop-filter: blur(8px);
+  }
+  .stage-toggle-btn:hover { background: var(--surface-hover); color: var(--text); border-color: var(--hairline-strong); }
+  .shell.stage-compact .hud-top { top: 10px; }
+  .shell.stage-compact .hud-bottom { bottom: 8px; }
+  .shell.stage-compact .metric-v { font-size: 19px; }
   #worldCanvas {
     position: absolute;
     inset: 0;
@@ -1333,6 +1704,114 @@ STUDIO_HTML = r"""<!DOCTYPE html>
   .region-chip:hover { border-color: var(--hairline-strong); color: var(--text); }
   .region-chip.active { background: var(--pass-soft); border-color: rgba(16, 185, 129, 0.35); color: var(--pass-bright); }
 
+  .ins-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+  .retry-pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    height: 28px; padding: 0 11px; border-radius: 99px;
+    border: 1px solid rgba(245, 158, 11, 0.35);
+    background: rgba(245, 158, 11, 0.12);
+    color: var(--warn); font-size: 11.5px; font-weight: 600;
+    cursor: pointer; transition: background 0.14s, border-color 0.14s, transform 0.12s;
+    white-space: nowrap;
+  }
+  .retry-pill:hover { background: rgba(245, 158, 11, 0.22); border-color: rgba(245, 158, 11, 0.55); }
+  .retry-pill:active { transform: scale(0.97); }
+  .sub-list-box {
+    margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--hairline);
+    display: flex; flex-direction: column; gap: 4px;
+  }
+  .sub-list-head {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 11px; color: var(--text-3); margin-bottom: 2px;
+  }
+  .sub-mini-act {
+    background: none; border: none; color: var(--accent); font-size: 11px;
+    cursor: pointer; padding: 0 4px;
+  }
+  .sub-mini-act:hover { text-decoration: underline; }
+  .sub-items { max-height: 128px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
+  .sub-chk-row {
+    display: flex; align-items: center; gap: 7px;
+    padding: 4px 6px; border-radius: 7px; font-size: 12px; color: var(--text-2);
+    cursor: pointer; user-select: none;
+  }
+  .sub-chk-row:hover { background: var(--surface-hover); color: var(--text); }
+  .sub-chk-row input { accent-color: var(--accent); width: 13px; height: 13px; flex-shrink: 0; }
+  .sub-chk-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .preset-row {
+    display: flex; align-items: center; gap: 5px; margin-bottom: 10px;
+  }
+  .preset-chip {
+    flex: 1; height: 24px; border-radius: 7px;
+    border: 1px solid var(--hairline); background: var(--surface-elev);
+    color: var(--text-2); font-size: 11px; font-weight: 550; cursor: pointer;
+    transition: border-color 0.14s, color 0.14s, background 0.14s;
+  }
+  .preset-chip:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+  .cfg-select {
+    height: 26px; padding: 0 8px; border-radius: 7px;
+    border: 1px solid var(--hairline); background: var(--surface-elev);
+    color: var(--text); font-size: 11.5px; outline: none; max-width: 132px;
+  }
+  .ins-icon-btn {
+    display: inline-flex; align-items: center; gap: 5px;
+    height: 28px; padding: 0 10px; border-radius: 99px;
+    border: 1px solid var(--hairline); background: var(--surface-elev);
+    color: var(--text-2); font-size: 11.5px; font-weight: 550; cursor: pointer;
+    transition: color 0.14s, border-color 0.14s, background 0.14s;
+    white-space: nowrap;
+  }
+  .ins-icon-btn:hover { color: var(--text); border-color: var(--hairline-strong); background: var(--surface-hover); }
+  .menu-pop {
+    position: absolute; top: 34px; right: 0; width: 196px;
+    padding: 6px; border-radius: 12px;
+    background: var(--surface-solid); border: 1px solid var(--hairline-strong);
+    box-shadow: var(--shadow-pop); z-index: 60;
+    opacity: 0; pointer-events: none; transform: translateY(-4px);
+    transition: opacity 0.15s, transform 0.15s;
+  }
+  .menu-pop.open { opacity: 1; pointer-events: auto; transform: translateY(0); }
+  .menu-item {
+    width: 100%; display: flex; align-items: center; justify-content: space-between;
+    padding: 7px 10px; border-radius: 8px; border: none; background: transparent;
+    color: var(--text); font-size: 12px; cursor: pointer; text-align: left;
+    transition: background 0.12s;
+  }
+  .menu-item:hover { background: var(--surface-hover); }
+  .menu-item span.sub { font-size: 10.5px; color: var(--text-3); }
+
+  /* ---- 数据洞察弹窗 ---- */
+  .analytics-modal { width: 720px; max-width: calc(100vw - 32px); padding: 20px 22px; }
+  .an-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 12px; }
+  .an-card {
+    padding: 13px 14px; border-radius: 12px;
+    background: var(--surface-elev); border: 1px solid var(--hairline);
+  }
+  .an-card.full { grid-column: 1 / -1; }
+  .an-title { font-size: 11.5px; font-weight: 650; color: var(--text-2); margin-bottom: 10px; display: flex; justify-content: space-between; }
+  .bar-row {
+    display: grid; grid-template-columns: 78px 1fr 64px; align-items: center; gap: 9px;
+    font-size: 11.5px; margin-bottom: 7px;
+  }
+  .bar-row:last-child { margin-bottom: 0; }
+  .bar-row.clickable { cursor: pointer; border-radius: 6px; padding: 2px 4px; margin: 0 -4px 5px; }
+  .bar-row.clickable:hover { background: var(--surface-hover); }
+  .bar-track { height: 7px; border-radius: 99px; background: var(--hairline); overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 99px; transition: width 0.3s ease; }
+  .bar-val { text-align: right; color: var(--text-2); font-size: 11px; }
+  .sub-stat-table { width: 100%; border-collapse: collapse; font-size: 11.8px; }
+  .sub-stat-table th { text-align: left; color: var(--text-3); font-weight: 600; padding: 4px 6px 6px; border-bottom: 1px solid var(--hairline); font-size: 11px; }
+  .sub-stat-table td { padding: 7px 6px; border-bottom: 1px solid var(--hairline); }
+  .sub-stat-table tr:last-child td { border-bottom: none; }
+
+  /* ---- 快捷键弹窗 ---- */
+  .kbd-row { display: flex; align-items: center; justify-content: space-between; padding: 6px 0; border-bottom: 1px solid var(--hairline); font-size: 12px; color: var(--text-2); }
+  .kbd-row:last-child { border-bottom: none; }
+  kbd {
+    display: inline-block; padding: 2px 7px; border-radius: 6px;
+    background: var(--surface-elev); border: 1px solid var(--hairline-strong);
+    color: var(--text); font-family: 'JetBrains Mono', Consolas, monospace; font-size: 11px;
+  }
   .search-wrap { position: relative; display: flex; align-items: center; flex-shrink: 0; }
   .search-ico { position: absolute; left: 10px; color: var(--text-3); pointer-events: none; }
   .search-box {
@@ -1349,13 +1828,88 @@ STUDIO_HTML = r"""<!DOCTYPE html>
     border-bottom: 1px solid var(--hairline); color: var(--text-3);
     font-size: 11px; font-weight: 600; letter-spacing: 0.02em;
     text-align: left; padding: 9px 14px; white-space: nowrap;
+    user-select: none;
   }
+  thead th.sortable { cursor: pointer; transition: color 0.14s, background 0.14s; }
+  thead th.sortable:hover { color: var(--text); background: var(--surface-hover); }
+  thead th.sort-active { color: var(--accent); }
+  .sort-ind { display: inline-block; margin-left: 4px; font-size: 10px; opacity: 0.35; }
+  thead th.sort-active .sort-ind { opacity: 1; color: var(--accent); }
   tbody td {
     padding: 0 14px; height: 40px; border-bottom: 1px solid var(--hairline);
     font-size: 12.2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
-  tbody tr { transition: background 0.12s; }
+  tbody tr { transition: background 0.12s, box-shadow 0.12s; cursor: pointer; }
   tbody tr:hover { background: var(--surface-hover); }
+  tbody tr.row-selected {
+    background: var(--accent-soft) !important;
+    box-shadow: inset 2.5px 0 0 var(--accent);
+  }
+
+  /* ---- 节点详情侧滑抽屉 ---- */
+  .drawer-mask {
+    position: fixed; inset: 0; z-index: 80;
+    background: rgba(2, 6, 15, 0.40);
+    opacity: 0; pointer-events: none;
+    transition: opacity 0.2s ease;
+  }
+  .drawer-mask.open { opacity: 1; pointer-events: auto; }
+  .detail-drawer {
+    position: fixed; top: 14px; right: 14px; bottom: 14px; width: 372px; max-width: calc(100vw - 28px);
+    z-index: 85;
+    display: flex; flex-direction: column;
+    border-radius: 16px;
+    background: var(--surface-solid);
+    border: 1px solid var(--hairline-strong);
+    box-shadow: 0 24px 64px -12px rgba(0, 0, 0, 0.65);
+    transform: translateX(calc(100% + 28px));
+    transition: transform 0.26s cubic-bezier(0.22, 1, 0.36, 1);
+    overflow: hidden;
+  }
+  .detail-drawer.open { transform: translateX(0); }
+  .dw-head {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 15px 18px 13px; border-bottom: 1px solid var(--hairline);
+  }
+  .dw-title { font-size: 13px; font-weight: 650; color: var(--text); letter-spacing: -0.01em; }
+  .dw-body {
+    flex: 1; overflow-y: auto; padding: 16px 18px 18px;
+    display: flex; flex-direction: column; gap: 14px;
+  }
+  .dw-node-card {
+    padding: 13px 14px; border-radius: 12px;
+    background: var(--surface-elev); border: 1px solid var(--hairline);
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .dw-node-name {
+    font-size: 13.5px; font-weight: 600; color: var(--text);
+    line-height: 1.45; word-break: break-word;
+  }
+  .dw-kv-grid {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 10px;
+  }
+  .dw-kv {
+    padding: 10px 12px; border-radius: 10px;
+    background: var(--surface-elev); border: 1px solid var(--hairline);
+  }
+  .dw-kv.full { grid-column: 1 / -1; }
+  .dw-k { font-size: 10.5px; color: var(--text-3); margin-bottom: 4px; letter-spacing: 0.02em; }
+  .dw-v { font-size: 12.5px; color: var(--text); font-weight: 550; word-break: break-word; line-height: 1.38; }
+  .dw-ip-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .dw-mini-btn {
+    height: 24px; padding: 0 9px; border-radius: 6px;
+    border: 1px solid var(--hairline); background: var(--surface);
+    color: var(--text-2); font-size: 11px; cursor: pointer; flex-shrink: 0;
+    transition: color 0.14s, border-color 0.14s, background 0.14s;
+  }
+  .dw-mini-btn:hover { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+  .dw-risk-track { height: 6px; border-radius: 99px; background: var(--hairline); overflow: hidden; margin-top: 7px; }
+  .dw-risk-fill { height: 100%; border-radius: 99px; transition: width 0.25s ease; }
+  .dw-foot {
+    padding: 12px 18px; border-top: 1px solid var(--hairline);
+    display: flex; align-items: center; gap: 8px;
+  }
+  .dw-foot .pill-btn { flex: 1; justify-content: center; height: 32px; border-radius: 10px; }
   tbody tr.enter-pass { animation: enterPass 0.6s ease-out; }
   tbody tr.enter-fail { animation: enterFail 0.55s ease-out; }
   @keyframes enterPass { 0% { background: rgba(16, 185, 129, 0.22); } 100% { background: transparent; } }
@@ -1472,10 +2026,44 @@ STUDIO_HTML = r"""<!DOCTYPE html>
         </button>
         <div class="popover right" id="cfgPop">
           <div class="pop-title"><span>筛选引擎参数</span></div>
+          <div class="preset-row">
+            <button class="preset-chip" data-preset="fast" type="button" title="≤1500ms · 风险≤0.005">极速严选</button>
+            <button class="preset-chip" data-preset="balanced" type="button" title="≤5000ms · 风险≤0.01">日常均衡</button>
+            <button class="preset-chip" data-preset="wide" type="button" title="≤8000ms · 风险≤0.05">宽松全扫</button>
+          </div>
           <div class="cfg-row"><span>并发通道数 (1–16)</span><input class="cfg-num" id="workersInput" type="number" min="1" max="16" value="8" /></div>
           <div class="cfg-row"><span>最大风控阈值</span><input class="cfg-num" id="riskInput" type="number" step="0.01" min="0" max="1" value="0.01" /></div>
           <div class="cfg-row"><span>初筛超时 (ms)</span><input class="cfg-num" id="delayInput" type="number" step="500" min="1000" max="15000" value="5000" /></div>
+          <div class="cfg-row">
+            <span>地图起点城市</span>
+            <select class="cfg-select" id="originSelect">
+              <option value="shanghai">上海 / 华东</option>
+              <option value="beijing">北京 / 华北</option>
+              <option value="guangzhou">广州 / 华南</option>
+              <option value="shenzhen">深圳 / 大湾区</option>
+              <option value="chengdu">成都 / 西南</option>
+              <option value="hk">香港</option>
+              <option value="taipei">台北</option>
+              <option value="tokyo">东京</option>
+              <option value="singapore">新加坡</option>
+              <option value="la">洛杉矶</option>
+              <option value="london">伦敦</option>
+              <option value="frankfurt">法兰克福</option>
+            </select>
+          </div>
           <label class="cfg-check"><input type="checkbox" id="autoImportChk" checked /> 筛选完成后自动导入/原地更新配置</label>
+          <div class="sub-list-box">
+            <div class="sub-list-head">
+              <span>检测订阅源（默认全选）</span>
+              <span>
+                <button class="sub-mini-act" id="subAllBtn" type="button">全选</button>
+                <button class="sub-mini-act" id="subNoneBtn" type="button">清空</button>
+              </span>
+            </div>
+            <div class="sub-items" id="subChecklist">
+              <div style="font-size:11.5px;color:var(--text-3);padding:4px 2px;">正在读取订阅列表...</div>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -1483,6 +2071,7 @@ STUDIO_HTML = r"""<!DOCTYPE html>
     <div class="top-right">
       <button class="ghost-btn" id="scheduleBtn" type="button">定时任务</button>
       <button class="ghost-btn" id="openFolderBtn" type="button">输出目录</button>
+      <button class="ghost-btn ghost-icon" id="kbdHelpBtn" type="button" title="键盘快捷键 (?)">?</button>
       <button class="ghost-btn ghost-icon" id="themeBtn" type="button" title="切换深色 / 浅色">◐</button>
       <button class="cta-btn" id="scanBtn" type="button">开始筛选</button>
     </div>
@@ -1496,6 +2085,7 @@ STUDIO_HTML = r"""<!DOCTYPE html>
       <div class="hud-status">
         <span class="phase-dot" id="phaseDot"></span>
         <span class="status-line" id="statusMsg">就绪 · 点击右上角「开始筛选」在全球地图上实时追踪节点纯净度</span>
+        <button class="stage-toggle-btn" id="stageToggleBtn" type="button" title="切换地图紧凑/展开视图">收起</button>
       </div>
       <div class="hud-metrics">
         <div class="metric"><span class="metric-k">待测</span><span class="metric-v tabular" id="kpiTotal">0</span></div>
@@ -1537,23 +2127,35 @@ STUDIO_HTML = r"""<!DOCTYPE html>
         </div>
         <div class="region-chips" id="regionChips" style="display:none;"></div>
       </div>
-      <div class="search-wrap">
-        <svg class="search-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-        <input class="search-box" id="searchInput" placeholder="筛选节点名、出口 IP、国家或 ISP..." />
+      <div class="ins-right">
+        <button class="retry-pill" id="retryTimeoutsBtn" type="button" style="display:none;" title="仅重新探测所有超时的节点">↻ 重测超时 <span class="tabular" id="timeoutCnt">0</span></button>
+        <button class="ins-icon-btn" id="analyticsBtn" type="button" title="打开延迟分布与地区纯净率洞察 (A)">洞察</button>
+        <div class="pop-anchor">
+          <button class="ins-icon-btn" id="exportBtn" type="button" title="批量复制或导出当前结果">导出 ▾</button>
+          <div class="menu-pop" id="exportPop">
+            <button class="menu-item" id="expCopyPureNames" type="button"><span>复制纯净节点名</span><span class="sub">按延迟</span></button>
+            <button class="menu-item" id="expCopyFiltered" type="button"><span>复制当前列表</span><span class="sub">含IP/风险</span></button>
+            <button class="menu-item" id="expDownloadCsv" type="button"><span>导出筛选 CSV</span><span class="sub">.csv</span></button>
+          </div>
+        </div>
+        <div class="search-wrap">
+          <svg class="search-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+          <input class="search-box" id="searchInput" placeholder="筛选节点名、出口 IP、国家或 ISP..." />
+        </div>
       </div>
     </div>
     <div class="table-wrap">
       <table>
         <thead>
-          <tr>
-            <th style="width:96px;">判定</th>
-            <th style="width:23%;">节点名称</th>
-            <th style="width:12%;">订阅源</th>
-            <th style="width:74px;">延迟</th>
+          <tr id="tableHeadRow">
+            <th class="sortable" data-sort="passed" style="width:96px;">判定<span class="sort-ind">↕</span></th>
+            <th class="sortable" data-sort="node" style="width:23%;">节点名称<span class="sort-ind">↕</span></th>
+            <th class="sortable" data-sort="sub" style="width:12%;">订阅源<span class="sort-ind">↕</span></th>
+            <th class="sortable" data-sort="delay" style="width:78px;">延迟<span class="sort-ind">↕</span></th>
             <th style="width:136px;">真实出口 IP</th>
-            <th style="width:66px;">地区</th>
+            <th class="sortable" data-sort="country" style="width:72px;">地区<span class="sort-ind">↕</span></th>
             <th style="width:19%;">ISP / 组织</th>
-            <th style="width:104px;">风控分</th>
+            <th class="sortable" data-sort="risk" style="width:108px;">风控分<span class="sort-ind">↕</span></th>
             <th>说明</th>
           </tr>
         </thead>
@@ -1596,6 +2198,94 @@ STUDIO_HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 
+<!-- 节点详情侧滑抽屉 -->
+<div class="drawer-mask" id="drawerMask"></div>
+<aside class="detail-drawer" id="detailDrawer" aria-label="节点详情">
+  <div class="dw-head">
+    <span class="dw-title">节点实测详情</span>
+    <button class="ghost-btn ghost-icon" id="dwCloseBtn" type="button" title="关闭 (ESC)" style="height:28px;width:28px;">×</button>
+  </div>
+  <div class="dw-body">
+    <div class="dw-node-card">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+        <span class="verdict-pill pass" id="dwVerdict">✓ 纯净</span>
+        <span class="cc-pill" id="dwCountryPill">-</span>
+      </div>
+      <div class="dw-node-name" id="dwNodeName">-</div>
+      <div style="font-size:11.5px;color:var(--text-3);" id="dwSubName">订阅源：-</div>
+    </div>
+    <div class="dw-kv-grid">
+      <div class="dw-kv">
+        <div class="dw-k">初筛延迟</div>
+        <div class="dw-v mono" id="dwDelay">-</div>
+      </div>
+      <div class="dw-kv">
+        <div class="dw-k">归属地区</div>
+        <div class="dw-v" id="dwRegionText">-</div>
+      </div>
+      <div class="dw-kv full">
+        <div class="dw-k">真实出口 IP</div>
+        <div class="dw-ip-row">
+          <span class="dw-v mono" id="dwIp">-</span>
+          <button class="dw-mini-btn" id="dwCopyIpInline" type="button">复制</button>
+        </div>
+      </div>
+      <div class="dw-kv full">
+        <div class="dw-k">ISP / ASN 组织</div>
+        <div class="dw-v" id="dwIsp">-</div>
+      </div>
+      <div class="dw-kv full">
+        <div style="display:flex;align-items:center;justify-content:space-between;">
+          <span class="dw-k" style="margin:0;">风险评分</span>
+          <span class="mono" style="font-size:12px;font-weight:600;" id="dwRiskText">-</span>
+        </div>
+        <div class="dw-risk-track"><div class="dw-risk-fill" id="dwRiskFill" style="width:0%;"></div></div>
+      </div>
+      <div class="dw-kv full">
+        <div class="dw-k">判定说明</div>
+        <div class="dw-v" id="dwReason">-</div>
+      </div>
+    </div>
+  </div>
+  <div class="dw-foot">
+    <button class="pill-btn" id="dwRetestBtn" type="button" style="color:var(--accent);border-color:rgba(56,189,248,0.32);">↻ 复测此节点</button>
+    <button class="pill-btn" id="dwFilterRegionBtn" type="button">筛选此地区</button>
+    <button class="pill-btn" id="dwCopyNameBtn" type="button">复制节点名</button>
+  </div>
+</aside>
+
+<!-- 数据洞察弹窗 -->
+<div class="modal-mask" id="analyticsModal">
+  <div class="modal analytics-modal">
+    <div style="display:flex;align-items:center;justify-content:space-between;">
+      <div class="modal-h" style="margin:0;">实测数据洞察 · 延迟分布与质量排行</div>
+      <button class="ghost-btn ghost-icon" id="analyticsCloseBtn" type="button" style="height:28px;width:28px;">×</button>
+    </div>
+    <div class="an-grid" id="analyticsBody">
+      <div class="an-card full" style="color:var(--text-3);font-size:12px;">暂无实测数据</div>
+    </div>
+  </div>
+</div>
+
+<!-- 快捷键说明弹窗 -->
+<div class="modal-mask" id="kbdModal">
+  <div class="modal" style="width:360px;">
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
+      <div class="modal-h" style="margin:0;">键盘快捷键</div>
+      <button class="ghost-btn ghost-icon" id="kbdCloseBtn" type="button" style="height:28px;width:28px;">×</button>
+    </div>
+    <div>
+      <div class="kbd-row"><span>聚焦节点搜索框</span><kbd>/</kbd></div>
+      <div class="kbd-row"><span>开始 / 停止筛选</span><kbd>S</kbd></div>
+      <div class="kbd-row"><span>展开 / 收起世界地图</span><kbd>M</kbd></div>
+      <div class="kbd-row"><span>打开 / 关闭数据洞察</span><kbd>A</kbd></div>
+      <div class="kbd-row"><span>切换深色 / 浅色主题</span><kbd>T</kbd></div>
+      <div class="kbd-row"><span>在列表中上下切换并联动地图</span><span><kbd>↑</kbd> <kbd>↓</kbd></span></div>
+      <div class="kbd-row"><span>关闭当前弹窗 / 抽屉</span><kbd>ESC</kbd></div>
+    </div>
+  </div>
+</div>
+
 <div class="toast" id="toast"></div>
 
 <script>
@@ -1605,7 +2295,12 @@ STUDIO_HTML = r"""<!DOCTYPE html>
   let currentFilter = "all";
   let currentRegion = "";
   let searchQuery = "";
+  let sortKey = "";      // "" | "passed" | "node" | "sub" | "delay" | "country" | "risk"
+  let sortDir = "asc";   // "asc" | "desc"
+  let hoveredRow = null;
+  let selectedRow = null;
   let allRows = [];
+  let sortRebuildTimer = null;
   let clients = [];
   let selectedClientId = "auto";
   let activeClient = null;
@@ -1645,6 +2340,31 @@ STUDIO_HTML = r"""<!DOCTYPE html>
     localStorage.setItem("pureip_theme_v4", next);
   });
 
+  // 地图紧凑/展开视图切换
+  const shellEl = document.querySelector(".shell");
+  const stageToggleBtn = $("stageToggleBtn");
+  function applyStageCompact(compact) {
+    shellEl.classList.toggle("stage-compact", compact);
+    stageToggleBtn.textContent = compact ? "展开地图" : "收起";
+    stageToggleBtn.title = compact ? "展开全球点阵地图" : "收起为紧凑遥测条以展示更多列表";
+    localStorage.setItem("pureip_stage_compact_v4", compact ? "1" : "0");
+    // 动画过渡期间多次同步 Canvas 尺寸，保证零拉伸
+    if (typeof resizeCanvas === "function") {
+      setTimeout(resizeCanvas, 60);
+      setTimeout(resizeCanvas, 160);
+      setTimeout(resizeCanvas, 300);
+    }
+  }
+  const savedCompact = localStorage.getItem("pureip_stage_compact_v4") === "1";
+  if (savedCompact) {
+    shellEl.classList.add("stage-compact");
+    stageToggleBtn.textContent = "展开地图";
+  }
+  stageToggleBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    applyStageCompact(!shellEl.classList.contains("stage-compact"));
+  });
+
   // 顶部 Popover 互斥
   const clientPop = $("clientPop");
   const cfgPop = $("cfgPop");
@@ -1663,12 +2383,69 @@ STUDIO_HTML = r"""<!DOCTYPE html>
     if (!cfgPop.contains(e.target) && e.target !== $("cfgBtn")) cfgPop.classList.remove("open");
   });
 
+  let availableSubs = [];
+  let selectedSubs = new Set();
+
+  function renderSubChecklist() {
+    const box = $("subChecklist");
+    if (!availableSubs.length) {
+      box.innerHTML = `<div style="font-size:11.5px;color:var(--text-3);padding:4px 2px;">未发现订阅源</div>`;
+      return;
+    }
+    box.innerHTML = availableSubs.map((s) => {
+      const chk = selectedSubs.has(s.name) ? "checked" : "";
+      return `<label class="sub-chk-row" title="${escapeHtml(s.name)}">
+        <input type="checkbox" data-sub="${escapeHtml(s.name)}" ${chk} />
+        <span class="sub-chk-name">${escapeHtml(s.name)}</span>
+      </label>`;
+    }).join("");
+  }
+
+  async function loadSubs() {
+    try {
+      const res = await fetch("/api/subs");
+      const j = await res.json();
+      availableSubs = (j && j.subs) ? j.subs : [];
+      selectedSubs = new Set(availableSubs.map((s) => s.name));
+      renderSubChecklist();
+      updateCfgSummary();
+    } catch {}
+  }
+
+  $("subChecklist").addEventListener("change", (e) => {
+    const cb = e.target.closest("input[type='checkbox']");
+    if (!cb) return;
+    const nm = cb.dataset.sub;
+    if (cb.checked) selectedSubs.add(nm); else selectedSubs.delete(nm);
+    updateCfgSummary();
+  });
+  $("subAllBtn").addEventListener("click", () => {
+    selectedSubs = new Set(availableSubs.map((s) => s.name));
+    renderSubChecklist();
+    updateCfgSummary();
+  });
+  $("subNoneBtn").addEventListener("click", () => {
+    selectedSubs.clear();
+    renderSubChecklist();
+    updateCfgSummary();
+  });
+
+  function updateTimeoutBtn() {
+    const btn = $("retryTimeoutsBtn");
+    const cnt = allRows.filter((r) => !r.passed && (String(r.reason || "").includes("超时") || String(r.reason || "").includes("切换失败"))).length;
+    $("timeoutCnt").textContent = String(cnt);
+    btn.style.display = (cnt > 0 && !isScanning) ? "inline-flex" : "none";
+  }
+
   function updateCfgSummary() {
     const w = Math.max(1, Math.min(16, parseInt($("workersInput").value || "8", 10)));
     $("workersInput").value = w;
     const r = $("riskInput").value || "0.01";
+    const subTag = (availableSubs.length > 0 && selectedSubs.size < availableSubs.length)
+      ? ` · ${selectedSubs.size}/${availableSubs.length}订阅`
+      : "";
     const imp = $("autoImportChk").checked ? "自动更新" : "仅保存";
-    $("cfgSummary").textContent = `${w} 通道 · ≤${r} · ${imp}`;
+    $("cfgSummary").textContent = `${w} 通道 · ≤${r}${subTag} · ${imp}`;
   }
   ["workersInput", "riskInput", "delayInput", "autoImportChk"].forEach((id) => {
     $(id).addEventListener("change", updateCfgSummary);
@@ -1770,12 +2547,18 @@ STUDIO_HTML = r"""<!DOCTYPE html>
       await fetch("/api/scan/stop", { method: "POST" });
       return;
     }
+    if (availableSubs.length > 0 && selectedSubs.size === 0) {
+      showToast("请至少在参数设置中勾选 1 个订阅源");
+      cfgPop.classList.add("open");
+      return;
+    }
     const payload = {
       mode: scanMode,
       workers: parseInt($("workersInput").value || "8", 10),
       max_risk: parseFloat($("riskInput").value || "0.01"),
       max_delay: parseInt($("delayInput").value || "5000", 10),
       auto_import: $("autoImportChk").checked,
+      selected_subs: (availableSubs.length > 0 && selectedSubs.size < availableSubs.length) ? Array.from(selectedSubs) : [],
     };
     const res = await fetch("/api/scan/start", {
       method: "POST",
@@ -1841,34 +2624,228 @@ STUDIO_HTML = r"""<!DOCTYPE html>
     return tr;
   }
 
+  function rowKey(r) {
+    return `${r.sub || ""}|${r.node || ""}|${r.ip || ""}`;
+  }
+
+  function updateSortHeaders() {
+    document.querySelectorAll("#tableHeadRow th.sortable").forEach((th) => {
+      const k = th.dataset.sort;
+      const active = sortKey === k;
+      th.classList.toggle("sort-active", active);
+      const ind = th.querySelector(".sort-ind");
+      if (ind) ind.textContent = active ? (sortDir === "asc" ? "↑" : "↓") : "↕";
+    });
+  }
+
+  $("tableHeadRow").addEventListener("click", (e) => {
+    const th = e.target.closest("th.sortable");
+    if (!th) return;
+    const k = th.dataset.sort;
+    if (sortKey !== k) {
+      sortKey = k;
+      sortDir = (k === "passed") ? "desc" : "asc";
+    } else if (sortDir === "asc") {
+      sortDir = "desc";
+    } else {
+      sortKey = "";
+      sortDir = "asc";
+    }
+    updateSortHeaders();
+    rebuildTable();
+  });
+
+  function compareRows(a, b) {
+    const mul = sortDir === "asc" ? 1 : -1;
+    if (sortKey === "passed") {
+      return ((a.passed ? 1 : 0) - (b.passed ? 1 : 0)) * mul;
+    }
+    if (sortKey === "delay") {
+      const da = Number(a.delay) || 999999;
+      const db = Number(b.delay) || 999999;
+      return (da - db) * mul;
+    }
+    if (sortKey === "risk") {
+      const ra = parseFloat(a.risk);
+      const rb = parseFloat(b.risk);
+      const va = Number.isFinite(ra) ? ra : 999;
+      const vb = Number.isFinite(rb) ? rb : 999;
+      return (va - vb) * mul;
+    }
+    const sa = String(a[sortKey] || "").toLowerCase();
+    const sb = String(b[sortKey] || "").toLowerCase();
+    return sa.localeCompare(sb, "zh-CN") * mul;
+  }
+
+  // 节点详情抽屉控制
+  const drawerMask = $("drawerMask");
+  const detailDrawer = $("detailDrawer");
+  function openDetailDrawer(r) {
+    selectedRow = r;
+    const key = rowKey(r);
+    tbody.querySelectorAll("tr").forEach((tr) => tr.classList.toggle("row-selected", tr.dataset.rkey === key));
+
+    const geo = resolveGeo(r.node, r.country);
+    const vd = $("dwVerdict");
+    vd.className = `verdict-pill ${r.passed ? "pass" : "fail"}`;
+    vd.textContent = r.passed ? "✓ 纯净通过" : "× 风控淘汰";
+    $("dwCountryPill").textContent = r.country && r.country !== "-" ? r.country : geo.code;
+    $("dwNodeName").textContent = r.node || "-";
+    $("dwSubName").textContent = `订阅源：${r.sub || "-"}`;
+
+    const d = Number(r.delay) || 0;
+    const dwDelay = $("dwDelay");
+    dwDelay.textContent = d > 0 ? `${d} ms` : "-";
+    dwDelay.className = "dw-v mono " + (d > 0 && d < 180 ? "lat-good" : d < 450 ? "lat-mid" : "lat-slow");
+
+    $("dwRegionText").textContent = `${geo.zh} (${r.country && r.country !== "-" ? r.country : geo.code})`;
+    $("dwIp").textContent = r.ip || "-";
+    $("dwIsp").textContent = r.isp || "-";
+
+    const riskNum = parseFloat(r.risk);
+    const riskPct = Number.isFinite(riskNum) ? Math.min(100, Math.max(4, riskNum * 1000)) : 0;
+    const riskCol = !Number.isFinite(riskNum) ? "var(--hairline)" : riskNum <= 0.01 ? "var(--pass)" : riskNum <= 0.05 ? "var(--warn)" : "var(--fail)";
+    $("dwRiskText").textContent = r.risk ?? "-";
+    $("dwRiskText").style.color = Number.isFinite(riskNum) ? riskCol : "var(--text-3)";
+    const fill = $("dwRiskFill");
+    fill.style.width = `${riskPct}%`;
+    fill.style.background = riskCol;
+
+    const rs = $("dwReason");
+    rs.textContent = r.reason || "-";
+    rs.style.color = r.passed ? "var(--pass-bright)" : "var(--text-2)";
+
+    const cc = (r.country && r.country !== "-") ? r.country.toUpperCase() : "";
+    const fBtn = $("dwFilterRegionBtn");
+    fBtn.style.display = cc ? "inline-flex" : "none";
+    fBtn.textContent = currentRegion === cc ? `取消筛选 ${cc}` : `筛选 ${cc} 节点`;
+    fBtn.dataset.cc = cc;
+
+    drawerMask.classList.add("open");
+    detailDrawer.classList.add("open");
+  }
+
+  function closeDetailDrawer() {
+    selectedRow = null;
+    drawerMask.classList.remove("open");
+    detailDrawer.classList.remove("open");
+    tbody.querySelectorAll("tr.row-selected").forEach((tr) => tr.classList.remove("row-selected"));
+  }
+
+  $("dwCloseBtn").addEventListener("click", closeDetailDrawer);
+  drawerMask.addEventListener("click", closeDetailDrawer);
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && detailDrawer.classList.contains("open")) closeDetailDrawer();
+  });
+
+  $("dwCopyIpInline").addEventListener("click", () => {
+    if (!selectedRow || !selectedRow.ip || selectedRow.ip === "-") return;
+    navigator.clipboard?.writeText(selectedRow.ip).then(() => showToast(`已复制出口 IP：${selectedRow.ip}`)).catch(() => {});
+  });
+  $("dwCopyNameBtn").addEventListener("click", () => {
+    if (!selectedRow || !selectedRow.node) return;
+    navigator.clipboard?.writeText(selectedRow.node).then(() => showToast("已复制节点名称")).catch(() => {});
+  });
+  $("dwRetestBtn").addEventListener("click", async () => {
+    if (!selectedRow) return;
+    if (isScanning) { showToast("当前有任务正在运行，请稍后再试"); return; }
+    const res = await fetch("/api/scan/retest-node", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sub: selectedRow.sub,
+        node: selectedRow.node,
+        mode: scanMode,
+        workers: 1,
+        max_risk: parseFloat($("riskInput").value || "0.01"),
+        max_delay: parseInt($("delayInput").value || "5000", 10),
+        auto_import: $("autoImportChk").checked,
+      }),
+    });
+    const j = await res.json();
+    if (!j.ok) showToast(j.error || "无法启动复测");
+    else showToast(`正在复测：${selectedRow.node}`);
+  });
+
+  $("retryTimeoutsBtn").addEventListener("click", async () => {
+    if (isScanning) return;
+    const res = await fetch("/api/scan/retry-timeouts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        mode: scanMode,
+        workers: parseInt($("workersInput").value || "8", 10),
+        max_risk: parseFloat($("riskInput").value || "0.01"),
+        max_delay: parseInt($("delayInput").value || "5000", 10),
+        auto_import: $("autoImportChk").checked,
+      }),
+    });
+    const j = await res.json();
+    if (!j.ok) showToast(j.error || "无法重测超时节点");
+    else showToast(`已启动 ${j.count || 0} 个超时节点复测`);
+  });
+
+  $("dwFilterRegionBtn").addEventListener("click", (e) => {
+    const cc = e.currentTarget.dataset.cc;
+    if (!cc) return;
+    toggleRegionFilter(cc);
+    e.currentTarget.textContent = currentRegion === cc ? `取消筛选 ${cc}` : `筛选 ${cc} 节点`;
+  });
+
+  // 列表 ↔ 地图双向联动：悬停高亮专属弧线，点击锁定并弹出详情抽屉
+  tbody.addEventListener("mouseover", (e) => {
+    const tr = e.target.closest("tr");
+    if (!tr || !tr._rowObj) return;
+    hoveredRow = tr._rowObj;
+  });
+  tbody.addEventListener("mouseleave", () => {
+    hoveredRow = null;
+  });
   tbody.addEventListener("click", (e) => {
     const td = e.target.closest(".ip-cell");
-    if (!td) return;
-    const ip = td.dataset.ip;
-    if (ip && ip !== "-") {
-      navigator.clipboard?.writeText(ip).then(() => showToast(`已复制出口 IP：${ip}`)).catch(() => {});
+    if (td) {
+      const ip = td.dataset.ip;
+      if (ip && ip !== "-") {
+        navigator.clipboard?.writeText(ip).then(() => showToast(`已复制出口 IP：${ip}`)).catch(() => {});
+      }
+      e.stopPropagation();
+      return;
+    }
+    const tr = e.target.closest("tr");
+    if (tr && tr._rowObj) {
+      openDetailDrawer(tr._rowObj);
     }
   });
 
+  function bindRowMeta(tr, r) {
+    tr._rowObj = r;
+    const k = rowKey(r);
+    tr.dataset.rkey = k;
+    if (selectedRow && rowKey(selectedRow) === k) tr.classList.add("row-selected");
+    return tr;
+  }
+
   function rebuildTable() {
     tbody.innerHTML = "";
+    const filtered = allRows.filter(rowMatches);
+    const list = sortKey ? filtered.slice().sort(compareRows) : filtered.slice().reverse();
     const frag = document.createDocumentFragment();
-    let visible = 0;
-    for (let i = allRows.length - 1; i >= 0; i--) {
-      if (rowMatches(allRows[i])) {
-        frag.appendChild(createRowEl(allRows[i], false));
-        visible++;
-      }
+    for (let i = 0; i < list.length; i++) {
+      frag.appendChild(bindRowMeta(createRowEl(list[i], false), list[i]));
     }
     tbody.appendChild(frag);
-    emptyState.style.display = visible === 0 ? "grid" : "none";
+    emptyState.style.display = list.length === 0 ? "grid" : "none";
   }
 
   function appendRow(r) {
     allRows.push(r);
-    if (rowMatches(r)) {
-      emptyState.style.display = "none";
-      tbody.insertBefore(createRowEl(r, true), tbody.firstChild);
+    if (!rowMatches(r)) return;
+    emptyState.style.display = "none";
+    if (!sortKey) {
+      tbody.insertBefore(bindRowMeta(createRowEl(r, true), r), tbody.firstChild);
+    } else {
+      clearTimeout(sortRebuildTimer);
+      sortRebuildTimer = setTimeout(rebuildTable, 180);
     }
   }
 
@@ -2002,7 +2979,23 @@ STUDIO_HTML = r"""<!DOCTYPE html>
     [/波兰|华沙|poland|\bpl\b/i, "PL", 21.01, 52.23, "波兰"],
   ];
 
-  const ORIGIN_GEO = { lon: 118.8, lat: 32.0 };
+  const ORIGIN_PRESETS = {
+    shanghai: { label: "上海 / 华东", lon: 121.47, lat: 31.23 },
+    beijing:  { label: "北京 / 华北", lon: 116.40, lat: 39.90 },
+    guangzhou:{ label: "广州 / 华南", lon: 113.26, lat: 23.13 },
+    shenzhen: { label: "深圳 / 大湾区", lon: 114.06, lat: 22.54 },
+    chengdu:  { label: "成都 / 西南", lon: 104.07, lat: 30.57 },
+    hk:       { label: "香港", lon: 114.17, lat: 22.32 },
+    taipei:   { label: "台北", lon: 121.56, lat: 25.03 },
+    tokyo:    { label: "东京", lon: 139.69, lat: 35.69 },
+    singapore:{ label: "新加坡", lon: 103.82, lat: 1.35 },
+    la:       { label: "洛杉矶", lon: -118.24, lat: 34.05 },
+    london:   { label: "伦敦", lon: -0.13, lat: 51.51 },
+    frankfurt:{ label: "法兰克福", lon: 8.68, lat: 50.11 },
+  };
+  let savedOriginKey = localStorage.getItem("pureip_origin_v4") || "shanghai";
+  if (!ORIGIN_PRESETS[savedOriginKey]) savedOriginKey = "shanghai";
+  let ORIGIN_GEO = { lon: ORIGIN_PRESETS[savedOriginKey].lon, lat: ORIGIN_PRESETS[savedOriginKey].lat };
 
   function resolveGeo(nodeName, countryCode) {
     const cc = (countryCode || "").trim().toUpperCase();
@@ -2282,6 +3275,29 @@ STUDIO_HTML = r"""<!DOCTYPE html>
       });
       ctx.restore();
 
+      // 1.5 赤道微光地平线 + 扫描期纵向雷达光束扫掠
+      const eqY = project(0, 0, box).y;
+      const eqGrad = ctx.createLinearGradient(box.mx, eqY, box.mx + box.mw, eqY);
+      eqGrad.addColorStop(0, "rgba(56,189,248,0)");
+      eqGrad.addColorStop(0.5, dark ? "rgba(56,189,248,0.12)" : "rgba(37,99,235,0.08)");
+      eqGrad.addColorStop(1, "rgba(56,189,248,0)");
+      ctx.save();
+      ctx.strokeStyle = eqGrad;
+      ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(box.mx, eqY); ctx.lineTo(box.mx + box.mw, eqY); ctx.stroke();
+      if (isScanning) {
+        const sweepP = (now % 4600) / 4600;
+        const sweepX = box.mx + sweepP * box.mw;
+        const sg = ctx.createLinearGradient(sweepX - 90, 0, sweepX, 0);
+        sg.addColorStop(0, "rgba(56,189,248,0)");
+        sg.addColorStop(1, currentStagePhase === "delay"
+          ? (dark ? "rgba(245,158,11,0.10)" : "rgba(217,119,6,0.07)")
+          : (dark ? "rgba(56,189,248,0.10)" : "rgba(37,99,235,0.07)"));
+        ctx.fillStyle = sg;
+        ctx.fillRect(Math.max(box.mx, sweepX - 90), box.my, Math.min(90, sweepX - box.mx), box.mh);
+      }
+      ctx.restore();
+
       // 2. 预计算已点亮纯净区域
       const litRegions = [];
       for (const r of regionStats.values()) {
@@ -2519,8 +3535,52 @@ STUDIO_HTML = r"""<!DOCTYPE html>
         return true;
       });
 
-      // 10. 纯净区域信标 + 计数徽章
+      // 10. 纯净区域信标 + 防重叠碰撞避让计数徽章 + 引导线
+      const labelItems = [];
+      ctx.font = "600 9.5px 'JetBrains Mono', 'Consolas', monospace";
       litRegions.forEach(({ r, pt }) => {
+        const tag = `${r.code} ${r.pass}`;
+        const tw = ctx.measureText(tag).width + 10;
+        const th = 16;
+        // 默认放右侧；靠右边界时放左侧
+        let bx = (pt.x + 7 + tw > box.mx + box.mw - 4) ? pt.x - 7 - tw : pt.x + 7;
+        let by = pt.y - th * 0.5;
+        labelItems.push({ r, pt, tag, tw, th, bx, by });
+      });
+
+      // 轻量级迭代碰撞避让（解决 HK/TW/MO、SG/MY、西欧密集重叠）
+      const minY = box.my + 4;
+      const maxY = box.my + box.mh - 18;
+      for (let iter = 0; iter < 6; iter++) {
+        for (let i = 0; i < labelItems.length; i++) {
+          for (let j = i + 1; j < labelItems.length; j++) {
+            const a = labelItems[i], b = labelItems[j];
+            const ox = Math.min(a.bx + a.tw + 3, b.bx + b.tw + 3) - Math.max(a.bx, b.bx);
+            const oy = Math.min(a.by + a.th + 3, b.by + b.th + 3) - Math.max(a.by, b.by);
+            if (ox > 0 && oy > 0) {
+              const push = (oy * 0.5) + 0.8;
+              if (a.by <= b.by) { a.by -= push; b.by += push; }
+              else { a.by += push; b.by -= push; }
+              // 若水平几乎重合且靠近密集区，略微左右错位
+              if (Math.abs(a.bx - b.bx) < 10 && iter === 0) {
+                if (a.pt.lon < b.pt.lon) a.bx -= 10; else b.bx -= 10;
+              }
+            }
+          }
+        }
+        labelItems.forEach((it) => {
+          it.bx = Math.max(box.mx + 4, Math.min(box.mx + box.mw - it.tw - 4, it.bx));
+          it.by = Math.max(minY, Math.min(maxY, it.by));
+        });
+      }
+
+      // 紧凑模式下只展示选中/悬停/前 6 地区标签，保证小视口同样清爽
+      const showCompactLimit = shellEl.classList.contains("stage-compact");
+      const topCodes = showCompactLimit
+        ? new Set(litRegions.slice().sort((x, y) => y.r.pass - x.r.pass).slice(0, 6).map((x) => x.r.code))
+        : null;
+
+      labelItems.forEach(({ r, pt, tag, tw, th, bx, by }) => {
         const isHi = currentRegion === r.code || hoveredRegion === r.code;
         ctx.save();
         ctx.fillStyle = C.passBright;
@@ -2532,22 +3592,86 @@ STUDIO_HTML = r"""<!DOCTYPE html>
         ctx.fillStyle = "#FFFFFF";
         ctx.beginPath(); ctx.arc(pt.x, pt.y, 1.4, 0, Math.PI * 2); ctx.fill();
 
-        const tag = `${r.code} ${r.pass}`;
-        ctx.font = "600 9.5px 'JetBrains Mono', 'Consolas', monospace";
-        const tw = ctx.measureText(tag).width + 10;
-        const bx = pt.x + 7, by = pt.y - 9;
-        ctx.fillStyle = C.labelBg;
-        ctx.strokeStyle = isHi ? C.passBright : C.labelBorder;
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        drawRoundRect(bx, by, tw, 16, 5);
-        ctx.fill();
-        ctx.stroke();
-        ctx.fillStyle = C.passBright;
-        ctx.textBaseline = "middle";
-        ctx.fillText(tag, bx + 5, by + 8.5);
+        const shouldDrawLabel = !topCodes || topCodes.has(r.code) || isHi;
+        if (shouldDrawLabel) {
+          // 若标签发生明显避让偏移，绘制一条极细引导线连回真实坐标点
+          const anchorX = bx > pt.x ? bx : bx + tw;
+          const anchorY = by + th * 0.5;
+          const dist = Math.hypot(anchorX - pt.x, anchorY - pt.y);
+          if (dist > 11) {
+            ctx.strokeStyle = isHi ? C.passBright : (dark ? "rgba(52,211,153,0.42)" : "rgba(5,150,105,0.45)");
+            ctx.lineWidth = 0.85;
+            ctx.beginPath(); ctx.moveTo(pt.x, pt.y); ctx.lineTo(anchorX, anchorY); ctx.stroke();
+          }
+
+          ctx.fillStyle = C.labelBg;
+          ctx.strokeStyle = isHi ? C.passBright : C.labelBorder;
+          ctx.lineWidth = isHi ? 1.2 : 1;
+          ctx.beginPath();
+          drawRoundRect(bx, by, tw, th, 5);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = C.passBright;
+          ctx.font = "600 9.5px 'JetBrains Mono', 'Consolas', monospace";
+          ctx.textBaseline = "middle";
+          ctx.fillText(tag, bx + 5, by + th * 0.5 + 0.5);
+        }
         ctx.restore();
       });
+
+      // 10.5 双向联动聚光弧线（悬停/选中下方表格行时，在地图上即时高亮该节点航线）
+      const focusRow = hoveredRow || selectedRow;
+      if (focusRow) {
+        const fGeo = resolveGeo(focusRow.node, focusRow.country);
+        const fPt = project(fGeo.lon, fGeo.lat, box);
+        const fCtrl = arcCtrl(originPt, fPt);
+        const fCol = focusRow.passed ? C.passBright : C.fail;
+        ctx.save();
+        ctx.strokeStyle = fCol;
+        ctx.shadowColor = fCol;
+        ctx.shadowBlur = 12;
+        ctx.lineWidth = 2.6;
+        ctx.beginPath();
+        ctx.moveTo(originPt.x, originPt.y);
+        ctx.quadraticCurveTo(fCtrl.x, fCtrl.y, fPt.x, fPt.y);
+        ctx.stroke();
+
+        // 沿聚光弧线往返滑行的聚焦光点
+        const tFocus = (now % 1150) / 1150;
+        const head = quadPt(originPt, fCtrl, fPt, tFocus);
+        ctx.fillStyle = "#FFFFFF";
+        ctx.beginPath(); ctx.arc(head.x, head.y, 3.0, 0, Math.PI * 2); ctx.fill();
+
+        // 目标点双层聚焦准星
+        const ringR = 7.5 + Math.sin(now * 0.008) * 1.8;
+        ctx.shadowBlur = 0;
+        ctx.strokeStyle = fCol;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath(); ctx.arc(fPt.x, fPt.y, ringR, 0, Math.PI * 2); ctx.stroke();
+        ctx.fillStyle = fCol;
+        ctx.beginPath(); ctx.arc(fPt.x, fPt.y, 4.2, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = "#FFFFFF";
+        ctx.beginPath(); ctx.arc(fPt.x, fPt.y, 1.6, 0, Math.PI * 2); ctx.fill();
+
+        // 简洁聚焦气泡（国家 · 延迟）
+        const fText = `${fGeo.zh} · ${focusRow.delay ? focusRow.delay + "ms" : "-"}`;
+        ctx.font = "600 10px 'Inter', 'Microsoft YaHei UI', sans-serif";
+        const fw = ctx.measureText(fText).width + 14;
+        const fx = Math.max(box.mx + 6, Math.min(box.mx + box.mw - fw - 6, fPt.x - fw * 0.5));
+        const fy = Math.max(box.my + 4, fPt.y - 30);
+        ctx.fillStyle = C.labelBg;
+        ctx.strokeStyle = fCol;
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        drawRoundRect(fx, fy, fw, 19, 6);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = fCol;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(fText, fx + fw * 0.5, fy + 10);
+        ctx.restore();
+      }
 
       // 11. 本机中枢信标（呼吸雷达环）
       ctx.save();
@@ -2620,11 +3744,18 @@ STUDIO_HTML = r"""<!DOCTYPE html>
         selectedClientId = data.selected_client_id || "auto";
         activeClient = data.active_client || null;
         renderClients();
+        loadSubs();
+      } else if (type === "retry_start") {
+        setScanningUI(true, "scanning");
+        currentStagePhase = "scanning";
+        updateTimeoutBtn();
       } else if (type === "scan_start") {
         setScanningUI(true, "scanning");
         currentStagePhase = "delay";
         allRows = [];
         currentRegion = "";
+        hoveredRow = null;
+        closeDetailDrawer();
         regionStats.clear();
         activeSlotMap.clear();
         delayProbeMap.clear();
@@ -2747,8 +3878,22 @@ STUDIO_HTML = r"""<!DOCTYPE html>
           floaters.push({ x: pt.x, y: pt.y - 8, dy: -12, text: "×", color: "#FB7185", born: now });
           pulseMetric("kpiFail", "glow-fail");
         }
-        appendRow(r);
+        if (data.retest) {
+          const idx = allRows.findIndex((x) => x.sub === r.sub && x.node === r.node);
+          if (idx >= 0) allRows[idx] = r; else allRows.push(r);
+          // 重算地图区域统计
+          regionStats.clear();
+          for (const item of allRows) recordRegion(resolveGeo(item.node, item.country), item);
+          renderRegionChips();
+          rebuildTable();
+          if (selectedRow && selectedRow.sub === r.sub && selectedRow.node === r.node) {
+            openDetailDrawer(r);
+          }
+        } else {
+          appendRow(r);
+        }
         updateKPIs(data.counts);
+        updateTimeoutBtn();
       } else if (type === "scan_done") {
         currentStagePhase = data.phase || "done";
         delayProbeMap.clear();
@@ -2756,6 +3901,7 @@ STUDIO_HTML = r"""<!DOCTYPE html>
         activeArcs = activeArcs.filter((a) => a.state !== "delay" && a.state !== "testing");
         renderActiveProbes();
         setScanningUI(false, data.phase || "done");
+        updateTimeoutBtn();
       }
     };
     es.onerror = () => { es.close(); setTimeout(connectSSE, 1500); };
@@ -2778,9 +3924,267 @@ STUDIO_HTML = r"""<!DOCTYPE html>
     renderRegionChips();
     rebuildTable();
     setScanningUI(Boolean(st.running), st.phase || "idle");
+    updateTimeoutBtn();
+    loadSubs();
     connectSSE();
   }
   bootstrap();
+
+  // v4.5: 地图起点城市选择
+  const originSelect = $("originSelect");
+  originSelect.value = savedOriginKey;
+  originSelect.addEventListener("change", () => {
+    const k = originSelect.value;
+    if (!ORIGIN_PRESETS[k]) return;
+    savedOriginKey = k;
+    ORIGIN_GEO = { lon: ORIGIN_PRESETS[k].lon, lat: ORIGIN_PRESETS[k].lat };
+    localStorage.setItem("pureip_origin_v4", k);
+    showToast(`地图起点已切换为：${ORIGIN_PRESETS[k].label}`);
+  });
+
+  // v4.6: 参数快捷预设 + 批量复制/CSV导出菜单
+  const PRESETS = {
+    fast:     { mode: "strict",   risk: "0.005", delay: "1500", label: "极速严选" },
+    balanced: { mode: "standard", risk: "0.01",  delay: "5000", label: "日常均衡" },
+    wide:     { mode: "standard", risk: "0.05",  delay: "8000", label: "宽松全扫" },
+  };
+  document.querySelectorAll(".preset-chip").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const p = PRESETS[btn.dataset.preset];
+      if (!p) return;
+      scanMode = p.mode;
+      document.querySelectorAll("#modeSeg .seg-opt").forEach((b) => b.classList.toggle("active", b.dataset.mode === p.mode));
+      $("riskInput").value = p.risk;
+      $("delayInput").value = p.delay;
+      updateCfgSummary();
+      showToast(`已应用「${p.label}」预设`);
+    });
+  });
+
+  const exportPop = $("exportPop");
+  $("exportBtn").addEventListener("click", (e) => {
+    e.stopPropagation();
+    clientPop.classList.remove("open");
+    cfgPop.classList.remove("open");
+    exportPop.classList.toggle("open");
+  });
+  document.addEventListener("click", (e) => {
+    if (!exportPop.contains(e.target) && e.target !== $("exportBtn")) exportPop.classList.remove("open");
+  });
+
+  $("expCopyPureNames").addEventListener("click", () => {
+    exportPop.classList.remove("open");
+    const list = allRows.filter((r) => r.passed).slice().sort((a, b) => (Number(a.delay) || 99999) - (Number(b.delay) || 99999));
+    if (!list.length) { showToast("暂无纯净通过的节点"); return; }
+    const txt = list.map((r) => r.node).join("\n");
+    navigator.clipboard?.writeText(txt).then(() => showToast(`已复制 ${list.length} 个纯净节点名`)).catch(() => {});
+  });
+  $("expCopyFiltered").addEventListener("click", () => {
+    exportPop.classList.remove("open");
+    const list = allRows.filter(rowMatches);
+    if (!list.length) { showToast("当前列表为空"); return; }
+    const lines = ["判定\t节点\t延迟(ms)\t出口IP\t地区\t风控分\t说明"];
+    list.forEach((r) => lines.push([r.passed ? "纯净" : "淘汰", r.node, r.delay, r.ip, r.country, r.risk, r.reason].join("\t")));
+    navigator.clipboard?.writeText(lines.join("\n")).then(() => showToast(`已复制 ${list.length} 条记录`)).catch(() => {});
+  });
+  $("expDownloadCsv").addEventListener("click", () => {
+    exportPop.classList.remove("open");
+    const list = allRows.filter(rowMatches);
+    if (!list.length) { showToast("当前列表为空"); return; }
+    const q = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+    const rows = [["判定", "订阅源", "节点名称", "延迟(ms)", "出口IP", "地区", "ISP/组织", "风险分", "说明"].map(q).join(",")];
+    list.forEach((r) => {
+      rows.push([r.passed ? "PASS" : "FAIL", r.sub, r.node, r.delay, r.ip, r.country, r.isp, r.risk, r.reason].map(q).join(","));
+    });
+    const blob = new Blob(["\uFEFF" + rows.join("\n")], { type: "text/csv;charset=utf-8;" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `PureIP_Filtered_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    showToast(`已导出 ${list.length} 条筛选结果`);
+  });
+
+  // v4.7: 数据洞察分析面板（延迟直方图 / 地区纯净率 / 订阅源对比 / 风险分布）
+  const analyticsModal = $("analyticsModal");
+  function renderAnalytics() {
+    const body = $("analyticsBody");
+    if (!allRows.length) {
+      body.innerHTML = `<div class="an-card full" style="color:var(--text-3);font-size:12px;">暂无实测数据 · 先运行一次筛选即可查看延迟与纯净度分析</div>`;
+      return;
+    }
+    // 1. 延迟分布
+    const bins = [
+      { label: "< 100ms",  cnt: 0, col: "#10B981" },
+      { label: "100–200",  cnt: 0, col: "#34D399" },
+      { label: "200–400",  cnt: 0, col: "#F59E0B" },
+      { label: "400ms+",   cnt: 0, col: "#F43F5E" },
+    ];
+    allRows.forEach((r) => {
+      const d = Number(r.delay) || 0;
+      if (d <= 0) bins[3].cnt++;
+      else if (d < 100) bins[0].cnt++;
+      else if (d < 200) bins[1].cnt++;
+      else if (d < 400) bins[2].cnt++;
+      else bins[3].cnt++;
+    });
+    const maxBin = Math.max(1, ...bins.map((b) => b.cnt));
+    const latHtml = bins.map((b) => `
+      <div class="bar-row">
+        <span class="mono" style="color:var(--text-2);">${b.label}</span>
+        <div class="bar-track"><div class="bar-fill" style="width:${(b.cnt / maxBin) * 100}%;background:${b.col};"></div></div>
+        <span class="bar-val tabular">${b.cnt} (${Math.round((b.cnt / allRows.length) * 100)}%)</span>
+      </div>`).join("");
+
+    // 2. 风险分分布
+    const rBins = [
+      { label: "极净 0.00", cnt: 0, col: "#10B981" },
+      { label: "低危 ≤0.01", cnt: 0, col: "#38BDF8" },
+      { label: "中危 ≤0.05", cnt: 0, col: "#F59E0B" },
+      { label: "高危 / 超时", cnt: 0, col: "#F43F5E" },
+    ];
+    allRows.forEach((r) => {
+      const rv = parseFloat(r.risk);
+      if (!Number.isFinite(rv)) rBins[3].cnt++;
+      else if (rv === 0) rBins[0].cnt++;
+      else if (rv <= 0.01) rBins[1].cnt++;
+      else if (rv <= 0.05) rBins[2].cnt++;
+      else rBins[3].cnt++;
+    });
+    const maxR = Math.max(1, ...rBins.map((b) => b.cnt));
+    const riskHtml = rBins.map((b) => `
+      <div class="bar-row">
+        <span style="color:var(--text-2);">${b.label}</span>
+        <div class="bar-track"><div class="bar-fill" style="width:${(b.cnt / maxR) * 100}%;background:${b.col};"></div></div>
+        <span class="bar-val tabular">${b.cnt} (${Math.round((b.cnt / allRows.length) * 100)}%)</span>
+      </div>`).join("");
+
+    // 3. 地区纯净率 Top 8
+    const byCC = new Map();
+    allRows.forEach((r) => {
+      const cc = (r.country && r.country !== "-") ? r.country.toUpperCase() : "未知";
+      if (!byCC.has(cc)) byCC.set(cc, { cc, pass: 0, total: 0, bestDelay: 99999 });
+      const st = byCC.get(cc);
+      st.total++;
+      if (r.passed) {
+        st.pass++;
+        const d = Number(r.delay) || 99999;
+        if (d > 0 && d < st.bestDelay) st.bestDelay = d;
+      }
+    });
+    const topCC = Array.from(byCC.values()).filter((x) => x.cc !== "未知").sort((a, b) => (b.pass - a.pass) || (a.bestDelay - b.bestDelay)).slice(0, 8);
+    const ccHtml = topCC.length ? topCC.map((x) => {
+      const rate = Math.round((x.pass / x.total) * 100);
+      return `<div class="bar-row clickable" data-an-cc="${escapeHtml(x.cc)}" title="点击按 ${escapeHtml(x.cc)} 筛选">
+        <span class="mono" style="font-weight:600;color:var(--text);">${escapeHtml(x.cc)}</span>
+        <div class="bar-track"><div class="bar-fill" style="width:${rate}%;background:${x.pass ? "#10B981" : "#F43F5E"};"></div></div>
+        <span class="bar-val tabular">${x.pass}/${x.total} (${rate}%)</span>
+      </div>`;
+    }).join("") : `<div style="color:var(--text-3);font-size:11.5px;">暂无地区归属数据</div>`;
+
+    // 4. 订阅源质量对比
+    const bySub = new Map();
+    allRows.forEach((r) => {
+      const nm = r.sub || "默认订阅";
+      if (!bySub.has(nm)) bySub.set(nm, { name: nm, pass: 0, total: 0, delaySum: 0, delayCnt: 0 });
+      const st = bySub.get(nm);
+      st.total++;
+      if (r.passed) st.pass++;
+      const d = Number(r.delay) || 0;
+      if (d > 0) { st.delaySum += d; st.delayCnt++; }
+    });
+    const subRows = Array.from(bySub.values()).sort((a, b) => (b.pass / b.total) - (a.pass / a.total));
+    const subTable = `<table class="sub-stat-table">
+      <thead><tr><th>订阅源</th><th>纯净 / 总数</th><th>纯净率</th><th>平均延迟</th></tr></thead>
+      <tbody>${subRows.map((s) => {
+        const rate = Math.round((s.pass / s.total) * 100);
+        const avg = s.delayCnt ? `${Math.round(s.delaySum / s.delayCnt)}ms` : "-";
+        return `<tr>
+          <td style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(s.name)}</td>
+          <td class="mono">${s.pass} / ${s.total}</td>
+          <td class="mono" style="color:${rate >= 40 ? "var(--pass-bright)" : rate > 0 ? "var(--warn)" : "var(--fail-bright)"};">${rate}%</td>
+          <td class="mono">${avg}</td>
+        </tr>`;
+      }).join("")}</tbody>
+    </table>`;
+
+    body.innerHTML = `
+      <div class="an-card"><div class="an-title"><span>延迟分布直方图</span><span class="mono">${allRows.length} 节点</span></div>${latHtml}</div>
+      <div class="an-card"><div class="an-title"><span>风控评分分布</span><span class="mono">${allRows.filter((r) => r.passed).length} 纯净</span></div>${riskHtml}</div>
+      <div class="an-card full"><div class="an-title"><span>地区纯净率排行 Top 8</span><span style="font-weight:400;color:var(--text-3);">点击条形直接筛选表格</span></div>${ccHtml}</div>
+      <div class="an-card full"><div class="an-title"><span>订阅源质量对比</span></div>${subTable}</div>`;
+  }
+
+  $("analyticsBtn").addEventListener("click", () => {
+    renderAnalytics();
+    analyticsModal.classList.add("open");
+  });
+  $("analyticsCloseBtn").addEventListener("click", () => analyticsModal.classList.remove("open"));
+  analyticsModal.addEventListener("click", (e) => {
+    if (e.target === analyticsModal) analyticsModal.classList.remove("open");
+    const row = e.target.closest("[data-an-cc]");
+    if (row) {
+      analyticsModal.classList.remove("open");
+      toggleRegionFilter(row.dataset.anCc);
+    }
+  });
+
+  // v4.8: 键盘快捷键体系
+  const kbdModal = $("kbdModal");
+  $("kbdHelpBtn").addEventListener("click", () => kbdModal.classList.add("open"));
+  $("kbdCloseBtn").addEventListener("click", () => kbdModal.classList.remove("open"));
+  kbdModal.addEventListener("click", (e) => { if (e.target === kbdModal) kbdModal.classList.remove("open"); });
+
+  document.addEventListener("keydown", (e) => {
+    const tag = (document.activeElement?.tagName || "").toLowerCase();
+    const typing = tag === "input" || tag === "textarea" || tag === "select";
+
+    if (e.key === "Escape") {
+      if (kbdModal.classList.contains("open")) { kbdModal.classList.remove("open"); return; }
+      if (analyticsModal.classList.contains("open")) { analyticsModal.classList.remove("open"); return; }
+      if (exportPop.classList.contains("open")) { exportPop.classList.remove("open"); return; }
+      if ($("scheduleModal").classList.contains("open")) { $("scheduleModal").classList.remove("open"); return; }
+      if (detailDrawer.classList.contains("open")) { closeDetailDrawer(); return; }
+      if (typing && document.activeElement === $("searchInput")) {
+        $("searchInput").value = "";
+        searchQuery = "";
+        rebuildTable();
+        $("searchInput").blur();
+      }
+      return;
+    }
+
+    if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
+
+    if (e.key === "/") {
+      e.preventDefault();
+      $("searchInput").focus();
+    } else if (e.key === "?") {
+      kbdModal.classList.toggle("open");
+    } else if (e.key.toLowerCase() === "s") {
+      scanBtn.click();
+    } else if (e.key.toLowerCase() === "m") {
+      stageToggleBtn.click();
+    } else if (e.key.toLowerCase() === "t") {
+      $("themeBtn").click();
+    } else if (e.key.toLowerCase() === "a") {
+      if (analyticsModal.classList.contains("open")) analyticsModal.classList.remove("open");
+      else { renderAnalytics(); analyticsModal.classList.add("open"); }
+    } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      const trs = Array.from(tbody.querySelectorAll("tr"));
+      if (!trs.length) return;
+      e.preventDefault();
+      const curIdx = trs.findIndex((tr) => tr.classList.contains("row-selected"));
+      const nextIdx = e.key === "ArrowDown"
+        ? (curIdx < 0 ? 0 : Math.min(trs.length - 1, curIdx + 1))
+        : (curIdx <= 0 ? 0 : curIdx - 1);
+      const targetTr = trs[nextIdx];
+      if (targetTr && targetTr._rowObj) {
+        openDetailDrawer(targetTr._rowObj);
+        targetTr.scrollIntoView({ block: "nearest" });
+      }
+    }
+  });
 
   setInterval(() => fetch("/api/heartbeat", { method: "POST" }).catch(() => {}), 3000);
   window.addEventListener("beforeunload", () => { try { navigator.sendBeacon("/api/bye", ""); } catch {} });
@@ -2863,6 +4267,10 @@ class StudioHandler(BaseHTTPRequestHandler):
                 CONTROLLER.unsubscribe(q)
             return
 
+        if parsed.path == "/api/subs":
+            self._send_json({"ok": True, "subs": CONTROLLER.list_active_subs()})
+            return
+
         if parsed.path == "/api/schedule/status":
             sio = io.StringIO()
             try:
@@ -2911,6 +4319,26 @@ class StudioHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/scan/stop":
             CONTROLLER.stop_scan()
             self._send_json({"ok": True})
+            return
+
+        if parsed.path == "/api/scan/retry-timeouts":
+            targets = body.get("targets") or []
+            if not targets:
+                with CONTROLLER.lock:
+                    targets = [
+                        {"sub": r.get("sub", ""), "node": r.get("node", "")}
+                        for r in CONTROLLER.state.get("results", [])
+                        if not r.get("passed") and ("超时" in str(r.get("reason", "")) or "切换失败" in str(r.get("reason", "")))
+                    ]
+            ok, msg = CONTROLLER.start_retry_scan(targets, body)
+            self._send_json({"ok": ok, "error": "" if ok else msg, "count": len(targets)})
+            return
+
+        if parsed.path == "/api/scan/retest-node":
+            sub = body.get("sub", "")
+            node = body.get("node", "")
+            ok, msg = CONTROLLER.start_retry_scan([{"sub": sub, "node": node}], body)
+            self._send_json({"ok": ok, "error": "" if ok else msg})
             return
 
         if parsed.path == "/api/open-folder":
