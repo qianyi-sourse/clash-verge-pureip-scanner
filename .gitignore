@@ -2,7 +2,7 @@
 PureIP_Aggregate.yaml
 purity_report.csv
 last_run.log
-endpoints.json
+schedule_history.log
 providers/
 *.bak
 

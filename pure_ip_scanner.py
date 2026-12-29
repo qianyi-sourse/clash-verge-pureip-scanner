@@ -53,11 +53,12 @@ def escape_re2(text: str) -> str:
     return "".join("\\" + ch if ch in special else ch for ch in text)
 
 
-def parse_profiles_yaml(profiles_yaml_path: str):
-    """解析 Clash Verge Rev 的 profiles.yaml，提取所有 remote 订阅条目（无第三方依赖）。"""
+def parse_all_profile_items(profiles_yaml_path: str):
+    """解析 Clash Verge Rev 的 profiles.yaml，返回 (current_uid, items)（无第三方依赖）。"""
     with open(profiles_yaml_path, "r", encoding="utf-8") as f:
         lines = f.readlines()
 
+    current_uid = ""
     items = []
     cur = None
     in_items = False
@@ -72,10 +73,12 @@ def parse_profiles_yaml(profiles_yaml_path: str):
         line = raw.rstrip("\r\n")
         if not line.strip() or line.lstrip().startswith("#"):
             continue
-        if line.startswith("items:"):
-            in_items = True
-            continue
         if not in_items:
+            if line.startswith("current:"):
+                current_uid = strip_quotes(line.split(":", 1)[1])
+                continue
+            if line.startswith("items:"):
+                in_items = True
             continue
         if line.startswith("- "):
             if cur:
@@ -90,12 +93,17 @@ def parse_profiles_yaml(profiles_yaml_path: str):
             if ":" in stripped and not stripped.startswith("- "):
                 k, v = stripped.split(":", 1)
                 k = k.strip()
-                if k in ("uid", "type", "name", "file", "url", "home"):
+                if k in ("uid", "type", "name", "file", "url", "home", "desc"):
                     cur[k] = strip_quotes(v)
 
     if cur:
         items.append(cur)
+    return current_uid, items
 
+
+def parse_profiles_yaml(profiles_yaml_path: str):
+    """解析 Clash Verge Rev 的 profiles.yaml，提取所有 remote 订阅条目（无第三方依赖）。"""
+    _, items = parse_all_profile_items(profiles_yaml_path)
     remotes = []
     for it in items:
         if it.get("type") == "remote" and it.get("url") and it.get("file"):
@@ -106,6 +114,60 @@ def parse_profiles_yaml(profiles_yaml_path: str):
                 "url": it.get("url", ""),
             })
     return remotes
+
+
+def find_imported_pureip_profiles(clash_dir: str, profile_uid: str = "LPureIPAggr1", target_profile_name: str = ""):
+    """查找 Clash Verge Rev 中已导入的纯净 IP 本地配置文件，支持按自定义名称或文件头标识自动匹配。"""
+    profiles_yaml = os.path.join(clash_dir, "profiles.yaml")
+    profiles_dir = os.path.join(clash_dir, "profiles")
+    if not os.path.isfile(profiles_yaml):
+        return []
+
+    _, items = parse_all_profile_items(profiles_yaml)
+    matched = []
+    seen_files = set()
+    target_lower = target_profile_name.strip().lower()
+
+    for it in items:
+        if it.get("type") != "local":
+            continue
+        uid = it.get("uid", "")
+        name = it.get("name", "")
+        fname = it.get("file", "")
+        desc = it.get("desc", "")
+        if not fname or fname in seen_files:
+            continue
+
+        fpath = os.path.join(profiles_dir, fname)
+        is_hit = False
+
+        if target_lower:
+            if target_lower in (uid.lower(), name.lower(), fname.lower()) or target_lower in name.lower():
+                is_hit = True
+        else:
+            if uid == profile_uid:
+                is_hit = True
+            elif any(k in (name + " " + desc + " " + fname).lower() for k in ("pureip_aggregate", "纯净ip动态聚合", "pureip")):
+                is_hit = True
+            elif os.path.isfile(fpath):
+                try:
+                    with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                        head = f.read(256)
+                    if "PureIP 动态聚合订阅" in head or "pure_ip_scanner.py" in head:
+                        is_hit = True
+                except Exception:
+                    pass
+
+        if is_hit:
+            seen_files.add(fname)
+            matched.append({
+                "uid": uid,
+                "name": name or uid or fname,
+                "file": fname,
+                "path": fpath,
+            })
+
+    return matched
 
 
 def _search_mihomo_in_dir(root_dir: str) -> str:
@@ -702,31 +764,79 @@ def is_clash_verge_running() -> bool:
         return False
 
 
-def install_to_clash_verge(clash_dir: str, yaml_path: str, profile_uid: str = "LPureIPAggr1", profile_name: str = "纯净IP动态聚合"):
-    """若 Clash Verge 未运行，则直接注册到 profiles.yaml；若正在运行，则打开文件夹定位配置文件以便拖入。"""
+def _atomic_copy_file(src_path: str, dst_path: str):
+    """原子覆盖目标文件，避免 Clash Verge 正在读取时读到半截内容。"""
+    os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+    tmp_path = dst_path + ".pureip.tmp"
+    shutil.copy2(src_path, tmp_path)
+    os.replace(tmp_path, dst_path)
+
+
+def install_to_clash_verge(
+    clash_dir: str,
+    yaml_path: str,
+    profile_uid: str = "LPureIPAggr1",
+    profile_name: str = "纯净IP动态聚合",
+    silent: bool = False,
+    target_profile_name: str = "",
+):
+    """优先原地更新 Clash Verge 中已导入的节点文件；若尚未导入则注册到 profiles.yaml。"""
     profiles_dir = os.path.join(clash_dir, "profiles")
     profiles_yaml = os.path.join(clash_dir, "profiles.yaml")
+    verge_running = is_clash_verge_running()
+
+    existing_profiles = find_imported_pureip_profiles(clash_dir, profile_uid, target_profile_name)
+    updated_targets = []
+
+    if existing_profiles:
+        for prof in existing_profiles:
+            _atomic_copy_file(yaml_path, prof["path"])
+            updated_targets.append(prof)
+
+        backup_path = None
+        if not verge_running and os.path.isfile(profiles_yaml):
+            now_ts = int(time.time())
+            backup_path = profiles_yaml + ".bak"
+            shutil.copy2(profiles_yaml, backup_path)
+            with open(profiles_yaml, "r", encoding="utf-8") as f:
+                p_content = f.read()
+            changed = False
+            for prof in updated_targets:
+                uid = prof.get("uid", "")
+                if uid and f"uid: {uid}" in p_content:
+                    pattern = re.compile(rf"(- uid: {re.escape(uid)}\b[\s\S]*?\bupdated:\s*)\d+")
+                    p_content, cnt = pattern.subn(rf"\g<1>{now_ts}", p_content, count=1)
+                    if cnt > 0:
+                        changed = True
+            if changed:
+                with open(profiles_yaml, "w", encoding="utf-8") as f:
+                    f.write(p_content)
+
+        return updated_targets, backup_path, verge_running, True
+
     target_file = f"{profile_uid}.yaml"
     target_path = os.path.join(profiles_dir, target_file)
-    shutil.copy2(yaml_path, target_path)
+    _atomic_copy_file(yaml_path, target_path)
+    fallback_target = [{"uid": profile_uid, "name": profile_name, "file": target_file, "path": target_path}]
 
-    if is_clash_verge_running():
-        try:
-            subprocess.Popen(["explorer", f"/select,{os.path.normpath(yaml_path)}"])
-        except Exception:
-            pass
-        return target_path, None, True
+    if verge_running:
+        if not silent:
+            try:
+                subprocess.Popen(["explorer", f"/select,{os.path.normpath(yaml_path)}"])
+            except Exception:
+                pass
+        return fallback_target, None, True, False
 
     now_ts = int(time.time())
     backup_path = profiles_yaml + ".bak"
     shutil.copy2(profiles_yaml, backup_path)
 
     with open(profiles_yaml, "r", encoding="utf-8") as f:
-        content = f.read()
+        p_content = f.read()
 
-    if f"uid: {profile_uid}" in content:
+    if f"uid: {profile_uid}" in p_content:
         pattern = re.compile(rf"(- uid: {re.escape(profile_uid)}\b[\s\S]*?\bupdated:\s*)\d+")
-        new_content, count = pattern.subn(rf"\g<1>{now_ts}", content, count=1)
+        new_content, count = pattern.subn(rf"\g<1>{now_ts}", p_content, count=1)
         if count > 0:
             with open(profiles_yaml, "w", encoding="utf-8") as f:
                 f.write(new_content)
@@ -740,9 +850,222 @@ def install_to_clash_verge(clash_dir: str, yaml_path: str, profile_uid: str = "L
             f"  updated: {now_ts}\n"
         )
         with open(profiles_yaml, "w", encoding="utf-8") as f:
-            f.write(content.rstrip() + entry)
+            f.write(p_content.rstrip() + entry)
 
-    return target_path, backup_path, False
+    return fallback_target, backup_path, False, False
+
+
+SCHEDULE_TASK_NAME = "ClashVergePureIPScanner"
+
+
+def _resolve_pythonw_exe() -> str:
+    exe = sys.executable or "python"
+    if exe.lower().endswith("python.exe"):
+        candidate = exe[:-10] + "pythonw.exe"
+        if os.path.isfile(candidate):
+            return candidate
+    return exe
+
+
+def append_schedule_history(script_dir: str, message: str):
+    ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    hist_path = os.path.join(script_dir, "schedule_history.log")
+    try:
+        with open(hist_path, "a", encoding="utf-8") as f:
+            f.write(f"[{ts}] {message}\n")
+    except Exception:
+        pass
+
+
+def install_windows_schedule(
+    script_path: str,
+    freq: str = "DAILY",
+    start_time: str = "04:00",
+    interval: int = 1,
+    mode: str = "standard",
+    max_risk: float = 0.01,
+    workers: int = 8,
+    clash_dir: str = "",
+    profile_name: str = "",
+):
+    """通过 Windows 计划任务（schtasks）注册定时后台静默扫描与节点文件更新。"""
+    if os.name != "nt":
+        print("[错误] 内置定时任务注册仅支持 Windows 系统，Linux/macOS 请使用 crontab。")
+        return False
+
+    freq_upper = freq.upper()
+    if freq_upper not in ("DAILY", "HOURLY", "WEEKLY"):
+        print(f"[错误] 不支持的定时频率：{freq}（可选 DAILY / HOURLY / WEEKLY）")
+        return False
+    if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", start_time):
+        print(f"[错误] 时间格式无效：{start_time}（请使用 24 小时制 HH:MM，例如 04:00）")
+        return False
+
+    py_exe = _resolve_pythonw_exe()
+    cmd_parts = [
+        f'"{py_exe}"',
+        "-X",
+        "utf8",
+        f'"{os.path.abspath(script_path)}"',
+        "--install",
+        "--silent",
+        "--mode",
+        mode,
+        "--max-risk",
+        str(max_risk),
+        "--workers",
+        str(workers),
+    ]
+    if clash_dir:
+        cmd_parts.extend(["--clash-dir", f'"{clash_dir}"'])
+    if profile_name:
+        cmd_parts.extend(["--profile-name", f'"{profile_name}"'])
+
+    tr_cmd = " ".join(cmd_parts)
+    schtasks_args = [
+        "schtasks",
+        "/Create",
+        "/F",
+        "/TN",
+        SCHEDULE_TASK_NAME,
+        "/SC",
+        freq_upper,
+        "/ST",
+        start_time,
+        "/TR",
+        tr_cmd,
+    ]
+    if interval > 1:
+        schtasks_args.extend(["/MO", str(interval)])
+
+    res = subprocess.run(schtasks_args, capture_output=True, text=True, errors="replace")
+    if res.returncode == 0:
+        freq_desc = {
+            "DAILY": f"每 {interval} 天" if interval > 1 else "每天",
+            "HOURLY": f"每 {interval} 小时",
+            "WEEKLY": f"每 {interval} 周" if interval > 1 else "每周",
+        }[freq_upper]
+        print(f"[成功] 已注册 Windows 定时任务「{SCHEDULE_TASK_NAME}」!")
+        print(f"  - 执行计划：{freq_desc}（起始时间 {start_time}）")
+        print(f"  - 筛选模式：{mode}（后台静默运行，自动原地更新已导入节点文件）")
+        print(f"  - 运行日志：{os.path.join(os.path.dirname(os.path.abspath(script_path)), 'schedule_history.log')}")
+        return True
+    else:
+        print(f"[错误] 注册定时任务失败：{res.stderr.strip() or res.stdout.strip()}")
+        return False
+
+
+def remove_windows_schedule():
+    if os.name != "nt":
+        print("[错误] 仅支持 Windows 系统。")
+        return False
+    res = subprocess.run(
+        ["schtasks", "/Delete", "/F", "/TN", SCHEDULE_TASK_NAME],
+        capture_output=True,
+        text=True,
+        errors="replace",
+    )
+    if res.returncode == 0:
+        print(f"[成功] 已删除 Windows 定时任务「{SCHEDULE_TASK_NAME}」。")
+        return True
+    print(f"[提示] 未能删除定时任务（可能尚未创建）：{res.stderr.strip() or res.stdout.strip()}")
+    return False
+
+
+def show_windows_schedule_status(script_dir: str):
+    if os.name != "nt":
+        print("[错误] 仅支持 Windows 系统。")
+        return
+    res = subprocess.run(
+        ["schtasks", "/Query", "/TN", SCHEDULE_TASK_NAME, "/V", "/FO", "LIST"],
+        capture_output=True,
+        text=True,
+        errors="replace",
+    )
+    if res.returncode == 0:
+        print(f"=== 定时任务「{SCHEDULE_TASK_NAME}」当前状态 ===")
+        for line in res.stdout.splitlines():
+            if any(k in line for k in ("TaskName", "Status", "Next Run Time", "Last Run Time", "Last Result", "Schedule Type", "Start Time", "任务名", "状态", "下次运行时间", "上次运行时间", "上次结果", "计划类型", "开始时间")):
+                print(" ", line.strip())
+    else:
+        print(f"[提示] 当前尚未注册定时任务「{SCHEDULE_TASK_NAME}」。")
+
+    hist_path = os.path.join(script_dir, "schedule_history.log")
+    if os.path.isfile(hist_path):
+        try:
+            with open(hist_path, "r", encoding="utf-8", errors="replace") as f:
+                recent = f.readlines()[-10:]
+            if recent:
+                print("\n=== 最近定时执行记录 ===")
+                for r in recent:
+                    print(" ", r.rstrip())
+        except Exception:
+            pass
+
+
+def interactive_schedule_menu(script_path: str, args):
+    script_dir = os.path.dirname(os.path.abspath(script_path))
+    while True:
+        print("\n============================================================")
+        print("  定时自动扫描与节点更新管理（Windows 计划任务）")
+        print("============================================================")
+        print("  [1] 开启/修改：每天定时自动扫描并更新已导入节点文件")
+        print("  [2] 开启/修改：每隔 N 小时自动扫描并更新已导入节点文件")
+        print("  [3] 查看当前定时任务状态与最近运行记录")
+        print("  [4] 取消（删除）定时任务")
+        print("  [0] 返回主菜单")
+        try:
+            sub = input("请选择 [0-4]：").strip()
+        except (EOFError, KeyboardInterrupt):
+            return
+
+        if sub == "1":
+            try:
+                t = input("请输入每天执行时间（24小时制 HH:MM，直接回车默认 04:00）：").strip() or "04:00"
+                m_in = input("请选择模式 [1] 标准纯净(默认) / [2] 严格家宽：").strip()
+                pname = input("指定要更新的已导入配置名（直接回车自动识别 PureIP_Aggregate / 纯净IP动态聚合）：").strip()
+            except (EOFError, KeyboardInterrupt):
+                return
+            mode = "strict" if m_in == "2" else "standard"
+            install_windows_schedule(
+                script_path,
+                freq="DAILY",
+                start_time=t,
+                interval=1,
+                mode=mode,
+                max_risk=args.max_risk,
+                workers=args.workers,
+                clash_dir=args.clash_dir,
+                profile_name=pname,
+            )
+        elif sub == "2":
+            try:
+                hrs_str = input("请输入间隔小时数（如 6 或 12，直接回车默认 12）：").strip() or "12"
+                hrs = max(1, min(int(hrs_str), 23))
+                t = input("请输入首次起始时间（HH:MM，直接回车默认 04:00）：").strip() or "04:00"
+                m_in = input("请选择模式 [1] 标准纯净(默认) / [2] 严格家宽：").strip()
+                pname = input("指定要更新的已导入配置名（直接回车自动识别）：").strip()
+            except (EOFError, KeyboardInterrupt, ValueError):
+                print("[提示] 输入格式无效，已取消。")
+                continue
+            mode = "strict" if m_in == "2" else "standard"
+            install_windows_schedule(
+                script_path,
+                freq="HOURLY",
+                start_time=t,
+                interval=hrs,
+                mode=mode,
+                max_risk=args.max_risk,
+                workers=args.workers,
+                clash_dir=args.clash_dir,
+                profile_name=pname,
+            )
+        elif sub == "3":
+            show_windows_schedule_status(script_dir)
+        elif sub == "4":
+            remove_windows_schedule()
+        elif sub == "0" or not sub:
+            return
 
 
 def detect_default_clash_dir(script_dir: str) -> str:
@@ -829,22 +1152,58 @@ def main():
     parser.add_argument("--workers", type=int, default=8, help="并发检测线程数 (默认 8)")
     parser.add_argument("--out-dir", default=script_dir, help="报告与聚合配置输出目录")
     parser.add_argument("--interactive", action="store_true", help="交互式选择筛选模式")
-    parser.add_argument("--install", action="store_true", help="自动导入到 Clash Verge Rev 订阅列表")
+    parser.add_argument("--install", action="store_true", help="自动更新已导入的节点文件或导入到 Clash Verge Rev")
+    parser.add_argument("--silent", action="store_true", help="后台静默模式（不弹窗、不交互，适合定时任务）")
+    parser.add_argument("--profile-name", default="", help="手动指定要原地更新的已导入配置名称或 UID")
+    parser.add_argument("--install-schedule", action="store_true", help="注册 Windows 定时任务（后台自动扫描并更新）")
+    parser.add_argument("--remove-schedule", action="store_true", help="删除已注册的 Windows 定时任务")
+    parser.add_argument("--schedule-status", action="store_true", help="查看当前 Windows 定时任务状态与历史日志")
+    parser.add_argument("--schedule-freq", choices=["DAILY", "HOURLY", "WEEKLY"], default="DAILY", help="定时频率（默认 DAILY）")
+    parser.add_argument("--schedule-time", default="04:00", help="定时起始时间 HH:MM（默认 04:00）")
+    parser.add_argument("--schedule-interval", type=int, default=1, help="定时步长（如 HOURLY 配合 12 表示每 12 小时）")
     args = parser.parse_args()
 
-    if args.interactive:
-        print("============================================================")
-        print("  Clash Verge Rev 纯净 IP 实测筛选与动态聚合生成工具")
-        print("============================================================")
-        print("请选择筛选严格程度：")
-        print("  [1] 标准纯净（推荐：保留家宽/ISP + 低风险原生干净节点）")
-        print("  [2] 严格家宽/ISP（仅保留非机房、非VPN、极低风险住宅/ISP节点）")
-        try:
-            choice = input("请输入 1 或 2（直接回车默认 1）：").strip()
-        except EOFError:
-            choice = "1"
-        args.mode = "strict" if choice == "2" else "standard"
-        print(f"\n已选择 [{args.mode}] 模式，开始检测...\n")
+    if args.install_schedule:
+        ok = install_windows_schedule(
+            os.path.abspath(__file__),
+            freq=args.schedule_freq,
+            start_time=args.schedule_time,
+            interval=max(1, args.schedule_interval),
+            mode=args.mode,
+            max_risk=args.max_risk,
+            workers=args.workers,
+            clash_dir=args.clash_dir,
+            profile_name=args.profile_name,
+        )
+        sys.exit(0 if ok else 1)
+
+    if args.remove_schedule:
+        ok = remove_windows_schedule()
+        sys.exit(0 if ok else 1)
+
+    if args.schedule_status:
+        show_windows_schedule_status(script_dir)
+        sys.exit(0)
+
+    if args.interactive and not args.silent:
+        while True:
+            print("============================================================")
+            print("  Clash Verge Rev 纯净 IP 实测筛选与动态聚合生成工具")
+            print("============================================================")
+            print("请选择操作：")
+            print("  [1] 立即扫描 - 标准纯净（推荐：保留家宽/ISP + 低风险原生干净节点）")
+            print("  [2] 立即扫描 - 严格家宽/ISP（仅保留非机房、非VPN、极低风险住宅/ISP节点）")
+            print("  [3] 定时任务管理（设置/查看/取消自动定时扫描并更新已导入节点）")
+            try:
+                choice = input("请输入 1 / 2 / 3（直接回车默认 1）：").strip()
+            except EOFError:
+                choice = "1"
+            if choice == "3":
+                interactive_schedule_menu(os.path.abspath(__file__), args)
+                continue
+            args.mode = "strict" if choice == "2" else "standard"
+            print(f"\n已选择 [{args.mode}] 模式，开始检测...\n")
+            break
 
     primary_api, fallback_api, delay_url, cfg_path = load_endpoints(script_dir, args)
     if not primary_api and not fallback_api:
@@ -1074,20 +1433,53 @@ def main():
             print(f"\n[完成] 动态聚合配置已生成：{yaml_path}")
             print(f"[完成] 实测明细报告已生成：{csv_path}")
             if args.install:
-                target_path, backup_path, verge_running = install_to_clash_verge(args.clash_dir, yaml_path)
-                if verge_running:
-                    print("\n[操作提示] 检测到 Clash Verge Rev 正在运行（此时直接改写 profiles.yaml 会在软件退出时被覆盖）。")
-                    print("已自动为你打开资源管理器并选中 PureIP_Aggregate.yaml：")
-                    print("  👉 直接把它拖进 Clash Verge Rev 的「订阅」页面即可立即生效（无需重启）！")
+                updated_targets, backup_path, verge_running, updated_existing = install_to_clash_verge(
+                    args.clash_dir,
+                    yaml_path,
+                    silent=args.silent,
+                    target_profile_name=args.profile_name,
+                )
+                target_names = ", ".join(f"{t['name']}({t['file']})" for t in updated_targets)
+                if updated_existing:
+                    print(f"\n[已原地更新] 已直接覆盖 Clash Verge 中已导入的节点文件：{target_names}")
+                    if backup_path:
+                        print(f"[备份] 原 profiles.yaml 已备份至：{backup_path}")
+                    if verge_running:
+                        print("[提示] Clash Verge Rev 正在运行，已跳过修改 profiles.yaml 防止冲突；在「订阅」中重新点击一下该配置（或下次启动）即可加载最新节点。")
+                    if args.silent:
+                        append_schedule_history(
+                            script_dir,
+                            f"SUCCESS mode={args.mode} alive={len(alive_nodes)} passed={total_passed} updated={target_names}",
+                        )
+                elif verge_running:
+                    print("\n[操作提示] 尚未检测到已导入的纯净 IP 配置，且 Clash Verge Rev 正在运行。")
+                    if not args.silent:
+                        print("已自动为你打开资源管理器并选中 PureIP_Aggregate.yaml：")
+                        print("  👉 首次使用请把它拖进 Clash Verge Rev 的「订阅」页面；以后每次定时或手动扫描都会自动原地更新它！")
+                    else:
+                        append_schedule_history(
+                            script_dir,
+                            f"PENDING_IMPORT mode={args.mode} alive={len(alive_nodes)} passed={total_passed} (未检测到已导入配置，请先拖入一次 PureIP_Aggregate.yaml)",
+                        )
                 else:
-                    print(f"[已自动导入] 已写入 Clash Verge 订阅：{target_path}")
+                    print(f"[已自动导入] 已写入 Clash Verge 订阅：{target_names}")
                     print(f"[备份] 原 profiles.yaml 已备份至：{backup_path}")
                     print("\n现在打开 Clash Verge Rev，在「订阅」中切换到「纯净IP动态聚合」（规则模式）即可使用。")
+                    if args.silent:
+                        append_schedule_history(
+                            script_dir,
+                            f"SUCCESS_NEW mode={args.mode} alive={len(alive_nodes)} passed={total_passed} imported={target_names}",
+                        )
             else:
                 print("\n使用方法：打开 Clash Verge Rev -> 订阅(Profiles) -> 将 PureIP_Aggregate.yaml 直接拖入窗口即可启用！")
         else:
             print("\n[提示] 当前筛选条件下未命中节点，可尝试放宽 --mode standard 或调高 --max-risk 0.02 后重试。")
             print(f"[完成] 实测明细报告已生成：{csv_path}")
+            if args.silent:
+                append_schedule_history(
+                    script_dir,
+                    f"NO_MATCH mode={args.mode} alive={len(alive_nodes)} passed=0 (保留原有节点文件未覆盖)",
+                )
 
     finally:
         if proc is not None:
