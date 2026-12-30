@@ -9,6 +9,7 @@ ip_purity_cache.json
 studio_settings.json
 endpoints.json
 providers/
+tests/last_test_run.log
 *.bak
 
 # Python 缓存与打包产物

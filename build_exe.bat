@@ -8,7 +8,16 @@ if not %errorlevel%==0 (
   python -m pip install --upgrade pyinstaller
 )
 echo [2/3] Building PureIP_Studio.exe ...
-python -m PyInstaller --noconfirm --onefile --noconsole --name "PureIP_Studio" --hidden-import "pure_ip_scanner" --add-data "endpoints.json;." "pure_ip_studio.py"
+set "EXTRA_WEB="
+if exist "web" set "EXTRA_WEB=--add-data web;web"
+python -m PyInstaller --noconfirm --onefile --noconsole --name "PureIP_Studio" ^
+  --hidden-import "pure_ip_scanner" ^
+  --hidden-import "core" ^
+  --hidden-import "core.settings" ^
+  --hidden-import "core.notify" ^
+  --hidden-import "core.diff" ^
+  --hidden-import "core.web_assets" ^
+  --add-data "endpoints.json;." %EXTRA_WEB% "pure_ip_studio.py"
 if %errorlevel%==0 (
   echo [3/3] Done! Output: "%~dp0dist\PureIP_Studio.exe"
   explorer /select,"%~dp0dist\PureIP_Studio.exe"

@@ -962,7 +962,7 @@ def generate_aggregate_yaml(output_path: str, prov_keys, passed_by_sub: dict, de
         active_keys.append(key)
         prefix = f"[{sub['name']}] "
         regex_filter = "^(" + "|".join(escape_re2(n) for n in orig_names) + ")$"
-        safe_filename = f"pureip_{sub['uid'] or key}.yaml"
+        safe_filename = f"pureip_{sub.get('uid') or key}.yaml"
         safe_path = f"./providers/{safe_filename}"
         sub_url = (sub.get("url") or "").strip()
         if sub_url:
@@ -1189,142 +1189,19 @@ def generate_aggregate_yaml(output_path: str, prov_keys, passed_by_sub: dict, de
     return True
 
 
-DEFAULT_STUDIO_SETTINGS = {
-    "enable_ipv6": False,
-    "enable_tun": False,
-    "custom_ai_domains": [],
-    "custom_direct_domains": [],
-    "custom_proxy_domains": [],
-    "webhook_url": "",
-    "toast_notify": True,
-    "alert_min_passed": 0,
-}
+from core.settings import (
+    DEFAULT_STUDIO_SETTINGS,
+    load_studio_settings,
+    save_studio_settings,
+    save_endpoints,
+    load_endpoints,
+)
+from core.notify import (
+    send_windows_toast,
+    send_webhook_notification,
+    send_scan_notification,
+)
 
-
-def load_studio_settings(script_dir: str) -> dict:
-    cfg = dict(DEFAULT_STUDIO_SETTINGS)
-    path = os.path.join(script_dir, "studio_settings.json")
-    if os.path.isfile(path):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                raw = json.load(f) or {}
-            if isinstance(raw, dict):
-                for k in DEFAULT_STUDIO_SETTINGS:
-                    if k in raw:
-                        cfg[k] = raw[k]
-        except Exception:
-            pass
-    return cfg
-
-
-def save_studio_settings(script_dir: str, data: dict) -> dict:
-    cur = load_studio_settings(script_dir)
-    for k in DEFAULT_STUDIO_SETTINGS:
-        if k in data:
-            cur[k] = data[k]
-    path = os.path.join(script_dir, "studio_settings.json")
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(cur, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
-    return cur
-
-
-def save_endpoints(script_dir: str, primary_api: str, fallback_api: str, delay_url: str) -> dict:
-    payload = {
-        "primary_api": (primary_api or "").strip(),
-        "fallback_api": (fallback_api or "").strip(),
-        "delay_url": (delay_url or "").strip(),
-    }
-    path = os.path.join(script_dir, "endpoints.json")
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
-    return payload
-
-
-def send_windows_toast(title: str, message: str) -> bool:
-    """零第三方依赖发送 Windows 系统通知气泡（后台非阻塞）。"""
-    if os.name != "nt":
-        return False
-    try:
-        t_esc = str(title).replace("'", "''")[:120]
-        m_esc = str(message).replace("'", "''")[:240]
-        ps = (
-            "Add-Type -AssemblyName System.Windows.Forms; "
-            "$n = New-Object System.Windows.Forms.NotifyIcon; "
-            "$n.Icon = [System.Drawing.SystemIcons]::Information; "
-            "$n.Visible = $true; "
-            f"$n.ShowBalloonTip(5000, '{t_esc}', '{m_esc}', [System.Windows.Forms.ToolTipIcon]::Info); "
-            "Start-Sleep -Seconds 6; $n.Dispose()"
-        )
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        subprocess.Popen(["powershell", "-NoProfile", "-Command", ps], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
-        return True
-    except Exception:
-        return False
-
-
-def send_webhook_notification(webhook_url: str, title: str, message: str, is_alert: bool = False) -> tuple:
-    """自动识别飞书 / 企微 / 钉钉 / Bark / Telegram / 通用 JSON Webhook 并推送结果。"""
-    url = (webhook_url or "").strip()
-    if not url:
-        return False, "未配置 Webhook"
-    prefix = "⚠️ [告警] " if is_alert else "✅ "
-    full_text = f"{prefix}{title}\n{message}"
-    low = url.lower()
-    try:
-        if "api.day.app" in low or "/bark/" in low:
-            q_title = urllib.parse.quote(prefix + title, safe="")
-            q_msg = urllib.parse.quote(message, safe="")
-            sep = "" if url.endswith("/") else "/"
-            req = urllib.request.Request(f"{url}{sep}{q_title}/{q_msg}", method="GET")
-            with urllib.request.urlopen(req, timeout=8.0) as resp:
-                return 200 <= resp.status < 300, f"HTTP {resp.status}"
-        if "open.feishu.cn" in low or "larksuite.com" in low:
-            payload = {"msg_type": "text", "content": {"text": full_text}}
-        elif "qyapi.weixin.qq.com" in low or "oapi.dingtalk.com" in low:
-            payload = {"msgtype": "text", "text": {"content": full_text}}
-        elif "api.telegram.org" in low:
-            payload = {"text": full_text}
-        else:
-            payload = {"title": prefix + title, "message": message, "is_alert": is_alert}
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json; charset=utf-8"}, method="POST")
-        with urllib.request.urlopen(req, timeout=8.0) as resp:
-            return 200 <= resp.status < 300, f"HTTP {resp.status}"
-    except Exception as e:
-        return False, str(e)[:120]
-
-
-def send_scan_notification(title: str, message: str, settings: dict = None, is_alert: bool = False) -> dict:
-    cfg = settings if isinstance(settings, dict) else {}
-    out = {"toast": False, "webhook": False, "webhook_detail": ""}
-    if cfg.get("toast_notify", False):
-        out["toast"] = send_windows_toast(title, message)
-    wh = (cfg.get("webhook_url") or "").strip()
-    if wh:
-        ok, detail = send_webhook_notification(wh, title, message, is_alert=is_alert)
-        out["webhook"] = ok
-        out["webhook_detail"] = detail
-    return out
-
-
-def load_endpoints(script_dir: str, args):
-    cfg_path = os.path.join(script_dir, "endpoints.json")
-    cfg = {}
-    if os.path.isfile(cfg_path):
-        try:
-            with open(cfg_path, "r", encoding="utf-8") as f:
-                cfg = json.load(f) or {}
-        except Exception:
-            cfg = {}
-
-    primary_api = args.purity_api or cfg.get("primary_api", "")
-    fallback_api = args.fallback_api or cfg.get("fallback_api", "")
-    delay_url = args.delay_url or cfg.get("delay_url", "")
-    return primary_api, fallback_api, delay_url, cfg_path
 
 
 def is_clash_verge_running() -> bool:

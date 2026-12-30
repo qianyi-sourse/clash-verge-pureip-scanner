@@ -39,9 +39,11 @@ for _p in (APP_DIR, BUNDLE_DIR):
         sys.path.insert(0, _p)
 
 import pure_ip_scanner as scanner
+from core.diff import compute_scan_diff, write_csv_report as _write_csv_report
+from core.web_assets import load_web_asset, render_studio_index
 
 APP_TITLE = "PureIP Studio"
-APP_VERSION = "5.9"
+APP_VERSION = "6.0"
 _SCHEME = "http"
 _HOST = "127.0.0.1"
 STUDIO_TOKEN = secrets.token_hex(24)
@@ -491,59 +493,7 @@ def _pick_free_ports(count: int, start_hint: int = 17900, exclude=None) -> list:
     return scanner.pick_free_ports(count, start_hint=start_hint, host=_HOST, exclude=exclude)
 
 
-def _write_csv_report(csv_path: str, rows: list):
-    """统一写出 UTF-8 BOM CSV 报告文件。"""
-    with open(csv_path, "w", encoding="utf-8-sig", newline="") as f:
-        writer = csv.writer(f)
-        writer.writerow(["订阅", "节点", "延迟(ms)", "出口IP", "国家", "ISP/组织", "风险分", "解锁服务", "结论", "原因"])
-        for r in rows:
-            utags = "/".join(r.get("unlock_tags") or [])
-            writer.writerow([
-                r.get("sub", ""), r.get("node", ""), r.get("delay", 0),
-                r.get("ip", "-"), r.get("country", "-"), r.get("isp", "-"),
-                r.get("risk", "-"), utags, "PASS" if r.get("passed") else "FAIL", r.get("reason", ""),
-            ])
-
-
-def compute_scan_diff(prev_results: list, curr_results: list) -> dict:
-    """对比本次扫描与上次扫描结果，识别新晋纯净、风控掉级与出口 IP 变更。"""
-    if not prev_results:
-        return {"has_prev": False, "newly_passed": [], "degraded": [], "ip_changed": []}
-    prev_map = {}
-    for r in prev_results:
-        k = (r.get("sub", ""), r.get("node", ""))
-        if k[0] and k[1]:
-            prev_map[k] = r
-    newly_passed = []
-    degraded = []
-    ip_changed = []
-    for r in curr_results:
-        k = (r.get("sub", ""), r.get("node", ""))
-        old = prev_map.get(k)
-        curr_ok = bool(r.get("passed"))
-        if old is None:
-            if curr_ok:
-                newly_passed.append({"sub": k[0], "node": k[1], "ip": r.get("ip", "-"), "country": r.get("country", "-"), "delay": r.get("delay", 0), "is_new": True})
-            continue
-        old_ok = bool(old.get("passed"))
-        if not old_ok and curr_ok:
-            newly_passed.append({"sub": k[0], "node": k[1], "ip": r.get("ip", "-"), "country": r.get("country", "-"), "delay": r.get("delay", 0), "is_new": False})
-        elif old_ok and not curr_ok:
-            degraded.append({"sub": k[0], "node": k[1], "prev_ip": old.get("ip", "-"), "ip": r.get("ip", "-"), "reason": r.get("reason", "")})
-        elif old_ok and curr_ok:
-            old_ip = (old.get("ip") or "").strip()
-            new_ip = (r.get("ip") or "").strip()
-            if old_ip and new_ip and old_ip != "-" and new_ip != "-" and old_ip != new_ip:
-                ip_changed.append({"sub": k[0], "node": k[1], "old_ip": old_ip, "new_ip": new_ip})
-    return {
-        "has_prev": True,
-        "newly_passed": newly_passed[:50],
-        "degraded": degraded[:50],
-        "ip_changed": ip_changed[:50],
-        "newly_passed_count": len(newly_passed),
-        "degraded_count": len(degraded),
-        "ip_changed_count": len(ip_changed),
-    }
+# _write_csv_report 与 compute_scan_diff 已抽取至 core.diff
 
 
 def _stop_mihomo_safely(proc, temp_dir: str):
@@ -2511,7 +2461,7 @@ STUDIO_HTML = r"""<!DOCTYPE html>
         <label class="cfg-check"><input type="checkbox" id="setEnableIpv6" /> 启用 IPv6 代理支持</label>
         <label class="cfg-check"><input type="checkbox" id="setEnableTun" /> 写入内置 TUN 网卡配置块</label>
       </div>
-      <div class="fld"><label>追加 AI 专属分流域名（走 🤖 AI 专属纯净组）</label><textarea id="setCustomAi" placeholder="例如：perplexity.ai, cursor.sh"></textarea></div>
+      <div class="fld"><label>追加 AI 专属分流域名（走 🤖 AI 服务组）</label><textarea id="setCustomAi" placeholder="例如：perplexity.ai, cursor.sh"></textarea></div>
       <div class="form-2">
         <div class="fld"><label>自定义直连域名（DIRECT）</label><textarea id="setCustomDirect" placeholder="例如：internal.company.com"></textarea></div>
         <div class="fld"><label>自定义强制代理域名（🚀 节点选择）</label><textarea id="setCustomProxy" placeholder="例如：example.org"></textarea></div>
@@ -4983,6 +4933,12 @@ class StudioHandler(BaseHTTPRequestHandler):
             qs = urllib.parse.parse_qs(parsed.query)
             token = (qs.get("token") or [""])[0]
         if not secrets.compare_digest(token, STUDIO_TOKEN):
+            try:
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                if 0 < length <= 1048576:
+                    self.rfile.read(length)
+            except Exception:
+                pass
             self._send_json({"ok": False, "error": "forbidden"}, code=403)
             return False
         return True
@@ -4990,13 +4946,27 @@ class StudioHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/":
-            raw = STUDIO_HTML.replace("__STUDIO_TOKEN_PLACEHOLDER__", STUDIO_TOKEN, 1).encode("utf-8")
+            raw = render_studio_index((BUNDLE_DIR, APP_DIR), STUDIO_TOKEN, STUDIO_HTML)
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(raw)
+            return
+
+        if parsed.path.startswith("/static/"):
+            rel = parsed.path[len("/static/"):]
+            raw, ctype = load_web_asset((BUNDLE_DIR, APP_DIR), rel)
+            if raw is not None:
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            self.send_error(404)
             return
 
         if parsed.path == "/api/state":

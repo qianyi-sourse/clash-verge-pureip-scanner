@@ -56,9 +56,15 @@
 - 首次运行若 Clash Verge Rev 正在运行，会自动打开资源管理器并选中 `PureIP_Aggregate.yaml`，拖入软件 **订阅（Profiles）** 页面并切换到 **规则（Rule）** 模式即可；后续再次扫描或定时任务执行时会自动原地覆盖更新，无需重复拖入。
 - 若运行期间 Clash Verge Rev 已关闭，脚本会自动注册为本地订阅「纯净IP动态聚合」，下次打开软件切换启用即可。
 
+### 5. 模块结构与全自动测试
+- **核心模块（`core/`）**：已拆分 `core/settings.py`（配置与接口读写）、`core/notify.py`（Windows 桌面通知与多平台 Webhook）、`core/diff.py`（历史对比与 CSV 报告）、`core/web_assets.py`（外部 `web/` 静态前端加载与回退），打包脚本 `build_exe.bat` 已同步适配。
+- **全自动测试与新功能用例自动同步（`tests/`）**：
+  - 双击 `run_tests.bat` 或运行 `python -X utf8 tests/run_all_tests.py --auto-sync -v`，即可离线全自动测试全部核心功能、配置中心、Webhook、YAML 生成、Studio HTTP API 与 Token 鉴权。
+  - 当代码库新增公开函数或 `/api/...` 路由时，`tests/sync_tests.py` 会自动检测并向 `tests/test_auto_generated.py` 追加基础测试用例，同时 `tests/test_feature_guard.py` 会在测试阶段守卫任何未同步测试的新增功能。
+
 ## 安全提示
 
-`.gitignore` 已默认忽略 `PureIP_Aggregate.yaml`、`purity_report.csv`、`last_run.log` 和 `schedule_history.log`。请勿将包含个人订阅链接或 Token 的配置文件提交到公开仓库。
+`.gitignore` 已默认忽略 `PureIP_Aggregate.yaml`、`purity_report.csv`、`ip_purity_cache.json`、`studio_settings.json`、`last_run.log` 和 `schedule_history.log`。请勿将包含个人订阅链接或 Token 的配置文件提交到公开仓库。
 
 ## License
 
