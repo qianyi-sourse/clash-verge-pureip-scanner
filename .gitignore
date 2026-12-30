@@ -9,8 +9,11 @@ ip_purity_cache.json
 studio_settings.json
 endpoints.json
 providers/
-tests/last_test_run.log
 *.bak
+
+# 本地自动化测试套件（不提交到远程仓库）
+tests/
+run_tests.bat
 
 # Python 缓存与打包产物
 __pycache__/

@@ -8,9 +8,14 @@ import os
 DEFAULT_STUDIO_SETTINGS = {
     "enable_ipv6": False,
     "enable_tun": False,
+    "rule_preset": "balanced",
     "custom_ai_domains": [],
     "custom_direct_domains": [],
     "custom_proxy_domains": [],
+    "starred_nodes": [],
+    "blacklist_nodes": [],
+    "blacklist_isps": [],
+    "region_top_n": 0,
     "webhook_url": "",
     "toast_notify": True,
     "alert_min_passed": 0,
@@ -83,3 +88,21 @@ def load_endpoints(script_dir: str, args=None):
     fallback_api = arg_fallback or cfg.get("fallback_api", "")
     delay_url = arg_delay or cfg.get("delay_url", "")
     return primary_api, fallback_api, delay_url, cfg_path
+
+
+def match_blacklist(node_name: str, isp: str = "", settings: dict = None) -> str:
+    """检查节点名或 ISP 是否命中黑名单关键词，命中则返回原因字符串，否则返回空串。"""
+    if not isinstance(settings, dict):
+        return ""
+    n_low = (node_name or "").lower()
+    for kw in (settings.get("blacklist_nodes") or []):
+        k = str(kw or "").strip()
+        if k and k.lower() in n_low:
+            return f"命中节点黑名单({k})"
+    i_low = (isp or "").lower()
+    if i_low and i_low != "-":
+        for kw in (settings.get("blacklist_isps") or []):
+            k = str(kw or "").strip()
+            if k and k.lower() in i_low:
+                return f"命中ISP黑名单({k})"
+    return ""

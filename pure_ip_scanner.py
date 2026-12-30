@@ -881,8 +881,8 @@ def evaluate_purity(info: dict, mode: str, max_risk: float) -> tuple:
         return False, "机房IP"
 
 
-def generate_aggregate_yaml(output_path: str, prov_keys, passed_by_sub: dict, delay_url: str, profiles_dir: str = "", ai_nodes=None, media_nodes=None, rule_options: dict = None):
-    """生成基于 proxy-providers 的动态聚合配置，包含规则模式全外网分流、实测解锁分组、地区分组、自定义规则、自动测速与故障转移。"""
+def generate_aggregate_yaml(output_path: str, prov_keys, passed_by_sub: dict, delay_url: str, profiles_dir: str = "", ai_nodes=None, media_nodes=None, rule_options: dict = None, starred_nodes=None):
+    """生成基于 proxy-providers 的动态聚合配置，包含规则模式全外网分流、收藏纯净分组、实测解锁分组、地区分组、自定义规则、自动测速与故障转移。"""
     opts = rule_options if isinstance(rule_options, dict) else {}
     enable_ipv6 = bool(opts.get("enable_ipv6", False))
     enable_tun = bool(opts.get("enable_tun", False))
@@ -1024,8 +1024,21 @@ def generate_aggregate_yaml(output_path: str, prov_keys, passed_by_sub: dict, de
     passed_set = set(all_passed_prefixed)
     valid_ai_nodes = [n for n in (ai_nodes or []) if n in passed_set]
     valid_media_nodes = [n for n in (media_nodes or []) if n in passed_set]
+    raw_starred = starred_nodes if starred_nodes is not None else (opts.get("starred_nodes") or [])
+    starred_prefixed = []
+    for s in raw_starred:
+        ss = str(s or "").strip()
+        if not ss:
+            continue
+        if "::" in ss:
+            sub_p, node_p = ss.split("::", 1)
+            cand = f"[{sub_p}] {node_p}"
+        else:
+            cand = ss
+        if cand in passed_set and cand not in starred_prefixed:
+            starred_prefixed.append(cand)
 
-    main_proxies = ["⚡ 自动测速", "🔄 故障转移"] + region_names + ["DIRECT"]
+    main_proxies = (["⭐ 我的收藏纯净"] if starred_prefixed else []) + ["⚡ 自动测速", "🔄 故障转移"] + region_names + ["DIRECT"]
     ai_proxies = (["🤖 AI 实测解锁"] if valid_ai_nodes else []) + non_hk_regions + ["🚀 节点选择", "⚡ 自动测速", "🔄 故障转移"]
     media_proxies = (["📺 流媒体实测解锁"] if valid_media_nodes else []) + ["🚀 节点选择", "⚡ 自动测速", "🔄 故障转移"] + region_names
     tg_proxies = ["🚀 节点选择", "⚡ 自动测速", "🔄 故障转移"] + region_names
@@ -1063,6 +1076,19 @@ def generate_aggregate_yaml(output_path: str, prov_keys, passed_by_sub: dict, de
         f"    url: {json.dumps(delay_url)}",
         "    interval: 300",
     ])
+
+    if starred_prefixed:
+        star_pat = "^(" + "|".join(escape_re2(n) for n in starred_prefixed) + ")$"
+        lines.extend([
+            "",
+            "  - name: ⭐ 我的收藏纯净",
+            "    type: url-test",
+            f"    use: {use_yaml}",
+            f"    url: {json.dumps(delay_url)}",
+            "    interval: 300",
+            "    tolerance: 50",
+            f"    filter: {json.dumps(star_pat, ensure_ascii=False)}",
+        ])
 
     if valid_ai_nodes:
         ai_pat = "^(" + "|".join(escape_re2(n) for n in valid_ai_nodes) + ")$"
@@ -1195,12 +1221,46 @@ from core.settings import (
     save_studio_settings,
     save_endpoints,
     load_endpoints,
+    match_blacklist,
 )
 from core.notify import (
     send_windows_toast,
     send_webhook_notification,
     send_scan_notification,
 )
+from core.scoring import (
+    compute_jitter_ms,
+    compute_node_quality_score,
+    select_top_per_region,
+    evaluate_subscription_health,
+)
+from core.presets import (
+    RULE_PRESETS,
+    list_rule_presets,
+    apply_rule_preset,
+)
+
+
+def probe_node_stability_via_worker(api_port: int, secret: str, proxy_name: str, delay_url: str, rounds: int = 3, timeout_ms: int = 5000) -> tuple:
+    """通过 Mihomo 控制接口对单节点执行多轮延迟采样，返回 (avg_delay_ms, jitter_ms, loss_pct)。"""
+    n_rounds = max(1, min(5, int(rounds or 1)))
+    samples = []
+    enc_name = urllib.parse.quote(proxy_name, safe="")
+    enc_url = urllib.parse.quote(delay_url, safe="")
+    for _ in range(n_rounds):
+        try:
+            data = api_request(
+                api_port,
+                secret,
+                "GET",
+                f"/proxies/{enc_name}/delay?url={enc_url}&timeout={int(timeout_ms)}",
+                timeout=max(3.0, timeout_ms / 1000.0 + 1.5),
+            )
+            d = int(data.get("delay", 0)) if isinstance(data, dict) else 0
+        except Exception:
+            d = 0
+        samples.append(d)
+    return compute_jitter_ms(samples)
 
 
 

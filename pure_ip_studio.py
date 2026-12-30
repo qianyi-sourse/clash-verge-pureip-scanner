@@ -43,7 +43,7 @@ from core.diff import compute_scan_diff, write_csv_report as _write_csv_report
 from core.web_assets import load_web_asset, render_studio_index
 
 APP_TITLE = "PureIP Studio"
-APP_VERSION = "6.0"
+APP_VERSION = "6.1"
 _SCHEME = "http"
 _HOST = "127.0.0.1"
 STUDIO_TOKEN = secrets.token_hex(24)
@@ -1063,6 +1063,9 @@ class StudioController:
             dedup_ip = max(0, int(params.get("dedup_ip", 0) or 0))
             use_cache = bool(params.get("use_cache", True))
             probe_unlock = bool(params.get("probe_unlock", False))
+            stability_probe = bool(params.get("stability_probe", False))
+            region_top_n = max(0, int(params.get("region_top_n", 0) or 0))
+            studio_settings = scanner.load_studio_settings(APP_DIR)
             data_dir = client_info.get("data_dir", "")
 
             if not data_dir or not os.path.isdir(data_dir):
@@ -1336,21 +1339,45 @@ class StudioController:
                         self._record_row(slot, row)
                         return row
 
+                    isp_val = info.get("isp") or info.get("org") or "-"
                     passed, reason = scanner.evaluate_purity(info, mode, max_risk)
+                    if passed:
+                        bl_reason = scanner.match_blacklist(node["orig_name"], isp_val, studio_settings)
+                        if bl_reason:
+                            passed, reason = False, bl_reason
                     unlocks = None
                     if passed and probe_unlock:
                         try:
                             unlocks = scanner.probe_unlocks_via_worker(port, exit_ip=info.get("ip", ""), timeout=5.0)
                         except Exception:
                             unlocks = None
+                    eff_delay = node["delay"]
+                    jitter_ms = 0
+                    loss_pct = 0
+                    if passed and stability_probe:
+                        try:
+                            avg_d, jit_d, loss_d = scanner.probe_node_stability_via_worker(
+                                api_port, secret, node["full_name"], delay_url, rounds=3, timeout_ms=max_delay
+                            )
+                            if avg_d > 0:
+                                eff_delay = avg_d
+                            jitter_ms, loss_pct = jit_d, loss_d
+                        except Exception:
+                            pass
                     risk_val = info.get("risk_score", 0.0)
+                    quality_score = scanner.compute_node_quality_score(
+                        eff_delay, risk_val, jitter_ms=jitter_ms, unlocks=unlocks, passed=passed, loss_pct=loss_pct
+                    )
                     row = {
                         "sub": node["sub_name"], "sub_key": node["sub_key"],
                         "node": node["orig_name"], "orig_name": node["orig_name"],
-                        "delay": node["delay"],
+                        "delay": eff_delay,
+                        "jitter": jitter_ms,
+                        "loss": loss_pct,
+                        "score": quality_score,
                         "ip": info.get("ip", "-"),
                         "country": info.get("country", "-"),
-                        "isp": info.get("isp") or info.get("org") or "-",
+                        "isp": isp_val,
                         "risk": f"{risk_val:.4f}" if isinstance(risk_val, (int, float)) else str(risk_val),
                         "unlocks": unlocks,
                         "unlock_tags": scanner.format_unlock_tags(unlocks),
@@ -1381,7 +1408,10 @@ class StudioController:
             csv_path = os.path.join(APP_DIR, "purity_report.csv")
             _write_csv_report(csv_path, results)
 
+            studio_settings = scanner.load_studio_settings(APP_DIR)
             passed_by_sub, dedup_dropped = scanner.deduplicate_passed_rows(results, max_per_ip=dedup_ip)
+            eff_top_n = region_top_n if region_top_n > 0 else int(studio_settings.get("region_top_n", 0) or 0)
+            passed_by_sub, topn_dropped = scanner.select_top_per_region(results, passed_by_sub, top_n=eff_top_n)
             ai_nodes, media_nodes = scanner.collect_unlock_node_sets(results, allowed_by_sub=passed_by_sub)
             scan_diff = compute_scan_diff(self.prev_results, results)
             total_passed = sum(len(v) for v in passed_by_sub.values())
@@ -1393,17 +1423,19 @@ class StudioController:
                 extra_notes.append(f"缓存命中 {run_cache_hits}")
             if dedup_dropped > 0:
                 extra_notes.append(f"IP去重 -{dedup_dropped}")
+            if topn_dropped > 0:
+                extra_notes.append(f"地区Top{eff_top_n} -{topn_dropped}")
             if probe_unlock:
                 extra_notes.append(f"AI解锁 {len(ai_nodes)} · 流媒体 {len(media_nodes)}")
             note_suffix = (" · " + " / ".join(extra_notes)) if extra_notes else ""
 
-            studio_settings = scanner.load_studio_settings(APP_DIR)
             if total_passed > 0:
                 self._emit_status(f"正在生成纯净聚合配置（{total_passed} 个纯净节点）...", "preparing")
                 scanner.generate_aggregate_yaml(
                     yaml_path, prov_keys, passed_by_sub, delay_url,
                     profiles_dir=profiles_dir, ai_nodes=ai_nodes, media_nodes=media_nodes,
                     rule_options=studio_settings,
+                    starred_nodes=studio_settings.get("starred_nodes"),
                 )
                 if auto_import:
                     import_res = import_or_update_for_client(yaml_path, client_info)
@@ -1471,11 +1503,21 @@ class StudioController:
 # =============================================================================
 
 STUDIO_HTML = r"""<!DOCTYPE html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>PureIP Studio · v5.9</title>
+<title>PureIP Studio · v6.1</title>
+<link rel="stylesheet" href="/static/custom.css" />
+<script>
+  (function() {
+    var mode = "system";
+    try { mode = localStorage.getItem("pureip_theme_mode_v6") || "system"; } catch (e) {}
+    var dark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+    var resolved = mode === "system" ? (dark ? "dark" : "light") : (mode === "light" ? "light" : "dark");
+    document.documentElement.setAttribute("data-theme", resolved);
+  })();
+</script>
 <style>
   :root, [data-theme="dark"] {
     --bg: #06080D;
@@ -2260,6 +2302,7 @@ STUDIO_HTML = r"""<!DOCTYPE html>
           <div class="cfg-row"><span>最大风控阈值</span><input class="cfg-num" id="riskInput" type="number" step="0.01" min="0" max="1" value="0.01" /></div>
           <div class="cfg-row"><span>初筛超时 (ms)</span><input class="cfg-num" id="delayInput" type="number" step="500" min="1000" max="15000" value="5000" /></div>
           <div class="cfg-row"><span title="0 表示不去重；设为 1 或 2 时，同一出口 IP 仅保留延迟最低的 N 条线路">同 IP 去重上限 (0=关)</span><input class="cfg-num" id="dedupIpInput" type="number" step="1" min="0" max="10" value="0" /></div>
+          <div class="cfg-row"><span title="0 表示全保留；设为 N 时每个国家/地区仅保留综合质量分最高的 Top N 节点">每地区 Top N (0=全保留)</span><input class="cfg-num" id="regionTopNInput" type="number" step="1" min="0" max="30" value="0" /></div>
           <div class="cfg-row">
             <span>地图起点城市</span>
             <select class="cfg-select" id="originSelect">
@@ -2279,6 +2322,7 @@ STUDIO_HTML = r"""<!DOCTYPE html>
           </div>
           <label class="cfg-check"><input type="checkbox" id="autoImportChk" checked /> 筛选完成后自动导入/原地更新配置</label>
           <label class="cfg-check"><input type="checkbox" id="probeUnlockChk" /> 启用 AI / 流媒体真实解锁检测（仅测纯净节点）</label>
+          <label class="cfg-check"><input type="checkbox" id="stabilityChk" /> 稳定性 3 次采样（测抖动、丢包与综合质量分）</label>
           <div class="cfg-row" style="margin-top:2px;">
             <label class="cfg-check" style="margin:0;"><input type="checkbox" id="useCacheChk" checked /> 启用出口 IP 6h 缓存（提速防限流）</label>
             <button class="sub-mini-act" id="clearCacheBtn" type="button">清空缓存</button>
@@ -2304,7 +2348,7 @@ STUDIO_HTML = r"""<!DOCTYPE html>
       <button class="ghost-btn" id="scheduleBtn" type="button">定时任务</button>
       <button class="ghost-btn" id="openFolderBtn" type="button">输出目录</button>
       <button class="ghost-btn ghost-icon" id="kbdHelpBtn" type="button" title="键盘快捷键 (?)">?</button>
-      <button class="ghost-btn ghost-icon" id="themeBtn" type="button" title="切换深色 / 浅色">◐</button>
+      <button class="ghost-btn ghost-icon" id="themeBtn" type="button" title="主题：跟随系统 · 点击切换">◐</button>
       <button class="cta-btn" id="scanBtn" type="button">开始筛选</button>
     </div>
   </header>
@@ -2456,7 +2500,8 @@ STUDIO_HTML = r"""<!DOCTYPE html>
     </div>
 
     <div class="set-sec">
-      <div class="set-sec-h"><span>2. 分流规则与内核选项（写入 PureIP_Aggregate.yaml）</span><span class="set-hint">逗号或换行分隔域名</span></div>
+      <div class="set-sec-h"><span>2. 分流规则模板、黑白名单与内核选项</span><span class="set-hint">支持一键预设，逗号或换行分隔</span></div>
+      <div class="preset-row" id="rulePresetRow"></div>
       <div class="set-checks">
         <label class="cfg-check"><input type="checkbox" id="setEnableIpv6" /> 启用 IPv6 代理支持</label>
         <label class="cfg-check"><input type="checkbox" id="setEnableTun" /> 写入内置 TUN 网卡配置块</label>
@@ -2465,6 +2510,10 @@ STUDIO_HTML = r"""<!DOCTYPE html>
       <div class="form-2">
         <div class="fld"><label>自定义直连域名（DIRECT）</label><textarea id="setCustomDirect" placeholder="例如：internal.company.com"></textarea></div>
         <div class="fld"><label>自定义强制代理域名（🚀 节点选择）</label><textarea id="setCustomProxy" placeholder="例如：example.org"></textarea></div>
+      </div>
+      <div class="form-2" style="margin-top:8px;">
+        <div class="fld"><label>节点黑名单关键词（命中自动淘汰）</label><textarea id="setBlacklistNodes" placeholder="例如：过期, 剩余流量, 官网"></textarea></div>
+        <div class="fld"><label>ISP 黑名单关键词（命中自动淘汰）</label><textarea id="setBlacklistIsps" placeholder="例如：DigitalOcean, Vultr"></textarea></div>
       </div>
     </div>
 
@@ -2654,14 +2703,42 @@ window.__STUDIO_TOKEN__ = "__STUDIO_TOKEN_PLACEHOLDER__";
     return String(s ?? "").replace(/[&<>"']/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
   }
 
-  // 主题切换（默认曜黑）
-  const savedTheme = localStorage.getItem("pureip_theme_v4") || "dark";
-  document.documentElement.setAttribute("data-theme", savedTheme);
+  // 主题切换（默认跟随系统深色/浅色，支持 system → light → dark 循环并实时监听系统切换）
+  const themeMq = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+  let themeMode = localStorage.getItem("pureip_theme_mode_v6") || "system";
+  if (!["system", "light", "dark"].includes(themeMode)) themeMode = "system";
+  function applyTheme(mode, notify) {
+    themeMode = mode;
+    const sysDark = themeMq ? themeMq.matches : true;
+    const resolved = mode === "system" ? (sysDark ? "dark" : "light") : mode;
+    document.documentElement.setAttribute("data-theme", resolved);
+    const btn = $("themeBtn");
+    if (mode === "system") {
+      btn.textContent = "◐";
+      btn.title = `主题：跟随系统（当前${resolved === "dark" ? "深色" : "浅色"}）· 点击切换`;
+    } else if (mode === "light") {
+      btn.textContent = "☀";
+      btn.title = "主题：浅色模式 · 点击切换";
+    } else {
+      btn.textContent = "☾";
+      btn.title = "主题：深色模式 · 点击切换";
+    }
+    if (notify) {
+      const label = mode === "system" ? `跟随系统（${resolved === "dark" ? "深色" : "浅色"}）` : (mode === "light" ? "浅色模式" : "深色模式");
+      showToast(`主题已切换为：${label}`);
+    }
+  }
+  applyTheme(themeMode, false);
+  if (themeMq) {
+    const onSysThemeChange = () => { if (themeMode === "system") applyTheme("system", false); };
+    if (themeMq.addEventListener) themeMq.addEventListener("change", onSysThemeChange);
+    else if (themeMq.addListener) themeMq.addListener(onSysThemeChange);
+  }
   $("themeBtn").addEventListener("click", () => {
-    const cur = document.documentElement.getAttribute("data-theme");
-    const next = cur === "dark" ? "light" : "dark";
-    document.documentElement.setAttribute("data-theme", next);
-    localStorage.setItem("pureip_theme_v4", next);
+    const order = ["system", "light", "dark"];
+    const next = order[(order.indexOf(themeMode) + 1) % order.length];
+    localStorage.setItem("pureip_theme_mode_v6", next);
+    applyTheme(next, true);
   });
 
   // 地图紧凑/展开视图切换
@@ -2882,8 +2959,10 @@ window.__STUDIO_TOKEN__ = "__STUDIO_TOKEN_PLACEHOLDER__";
       max_risk: parseFloat($("riskInput").value || "0.01"),
       max_delay: parseInt($("delayInput").value || "5000", 10),
       dedup_ip: parseInt(($("dedupIpInput") && $("dedupIpInput").value) || "0", 10),
+      region_top_n: parseInt(($("regionTopNInput") && $("regionTopNInput").value) || "0", 10),
       use_cache: $("useCacheChk") ? $("useCacheChk").checked : true,
       probe_unlock: $("probeUnlockChk") ? $("probeUnlockChk").checked : false,
+      stability_probe: $("stabilityChk") ? $("stabilityChk").checked : false,
       auto_import: $("autoImportChk").checked,
       selected_subs: (availableSubs.length > 0 && selectedSubs.size < availableSubs.length) ? Array.from(selectedSubs) : [],
     };
@@ -3200,6 +3279,11 @@ window.__STUDIO_TOKEN__ = "__STUDIO_TOKEN_PLACEHOLDER__";
         showToast("已加入 ★ 收藏");
       }
       saveStars();
+      fetch("/api/stars/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ starred_nodes: Array.from(starredKeys) }),
+      }).catch(() => {});
       const starEl = $("cntStar");
       if (starEl) starEl.textContent = String(allRows.filter((r) => starredKeys.has(starId(r))).length);
       if (currentFilter === "starred") rebuildTable();
@@ -3347,13 +3431,38 @@ window.__STUDIO_TOKEN__ = "__STUDIO_TOKEN_PLACEHOLDER__";
   function _parseDomainLines(txt) {
     return String(txt || "").split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean);
   }
+  let _rulePresets = [];
+  let _activeRulePreset = "balanced";
+  function _renderPresetChips() {
+    const box = $("rulePresetRow");
+    if (!box) return;
+    box.innerHTML = _rulePresets.map((p) =>
+      `<button class="preset-chip ${p.id === _activeRulePreset ? "active" : ""}" type="button" data-rpid="${escapeHtml(p.id)}" title="${escapeHtml(p.desc)}">${escapeHtml(p.name)}</button>`
+    ).join("");
+    box.querySelectorAll(".preset-chip").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const p = _rulePresets.find((x) => x.id === btn.dataset.rpid);
+        if (!p) return;
+        _activeRulePreset = p.id;
+        $("setCustomAi").value = (p.custom_ai_domains || []).join("\n");
+        $("setCustomDirect").value = (p.custom_direct_domains || []).join("\n");
+        $("setCustomProxy").value = (p.custom_proxy_domains || []).join("\n");
+        _renderPresetChips();
+        showToast(`已套用预设模板：${p.name}（点击保存生效）`);
+      });
+    });
+  }
   $("settingsBtn").addEventListener("click", async () => {
     settingsModal.classList.add("open");
     try {
-      const res = await fetch("/api/settings");
+      const [res, presRes] = await Promise.all([fetch("/api/settings"), fetch("/api/presets")]);
       const j = await res.json();
+      const pj = await presRes.json();
+      _rulePresets = pj.presets || [];
       const ep = j.endpoints || {};
       const st = j.settings || {};
+      _activeRulePreset = st.rule_preset || "balanced";
+      _renderPresetChips();
       $("setPrimaryApi").value = ep.primary_api || "";
       $("setFallbackApi").value = ep.fallback_api || "";
       $("setDelayUrl").value = ep.delay_url || "";
@@ -3362,6 +3471,8 @@ window.__STUDIO_TOKEN__ = "__STUDIO_TOKEN_PLACEHOLDER__";
       $("setCustomAi").value = (st.custom_ai_domains || []).join("\n");
       $("setCustomDirect").value = (st.custom_direct_domains || []).join("\n");
       $("setCustomProxy").value = (st.custom_proxy_domains || []).join("\n");
+      $("setBlacklistNodes").value = (st.blacklist_nodes || []).join("\n");
+      $("setBlacklistIsps").value = (st.blacklist_isps || []).join("\n");
       $("setToastNotify").checked = st.toast_notify !== false;
       $("setAlertMin").value = String(st.alert_min_passed || 0);
       $("setWebhookUrl").value = st.webhook_url || "";
@@ -3381,11 +3492,14 @@ window.__STUDIO_TOKEN__ = "__STUDIO_TOKEN_PLACEHOLDER__";
         delay_url: $("setDelayUrl").value.trim(),
       },
       settings: {
+        rule_preset: _activeRulePreset,
         enable_ipv6: $("setEnableIpv6").checked,
         enable_tun: $("setEnableTun").checked,
         custom_ai_domains: _parseDomainLines($("setCustomAi").value),
         custom_direct_domains: _parseDomainLines($("setCustomDirect").value),
         custom_proxy_domains: _parseDomainLines($("setCustomProxy").value),
+        blacklist_nodes: _parseDomainLines($("setBlacklistNodes").value),
+        blacklist_isps: _parseDomainLines($("setBlacklistIsps").value),
         toast_notify: $("setToastNotify").checked,
         alert_min_passed: Math.max(0, parseInt($("setAlertMin").value || "0", 10) || 0),
         webhook_url: $("setWebhookUrl").value.trim(),
@@ -5009,7 +5123,17 @@ class StudioHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/health":
-            self._send_json({"ok": True, "health": CONTROLLER.get_health_info()})
+            with CONTROLLER.lock:
+                cur_rows = list(CONTROLLER.state.get("results", []))
+            self._send_json({
+                "ok": True,
+                "health": CONTROLLER.get_health_info(),
+                "sub_health": scanner.evaluate_subscription_health(cur_rows),
+            })
+            return
+
+        if parsed.path == "/api/presets":
+            self._send_json({"ok": True, "presets": scanner.list_rule_presets()})
             return
 
         if parsed.path == "/api/settings":
@@ -5039,6 +5163,12 @@ class StudioHandler(BaseHTTPRequestHandler):
         if not self._check_auth(parsed):
             return
         body = self._read_json()
+
+        if parsed.path == "/api/stars/sync":
+            stars = [str(x).strip() for x in (body.get("starred_nodes") or []) if str(x).strip()]
+            saved = scanner.save_studio_settings(APP_DIR, {"starred_nodes": stars})
+            self._send_json({"ok": True, "starred_nodes": saved.get("starred_nodes", [])})
+            return
 
         if parsed.path == "/api/settings/save":
             try:

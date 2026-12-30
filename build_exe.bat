@@ -16,6 +16,8 @@ python -m PyInstaller --noconfirm --onefile --noconsole --name "PureIP_Studio" ^
   --hidden-import "core.settings" ^
   --hidden-import "core.notify" ^
   --hidden-import "core.diff" ^
+  --hidden-import "core.scoring" ^
+  --hidden-import "core.presets" ^
   --hidden-import "core.web_assets" ^
   --add-data "endpoints.json;." %EXTRA_WEB% "pure_ip_studio.py"
 if %errorlevel%==0 (
