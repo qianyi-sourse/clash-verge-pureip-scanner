@@ -1,5 +1,5 @@
 {
-  "primary_api": "",
-  "fallback_api": "",
-  "delay_url": ""
+  "primary_api": "https://api.ipapi.is",
+  "fallback_api": "http://ip-api.com/json/?fields=61439",
+  "delay_url": "http://www.gstatic.com/generate_204"
 }

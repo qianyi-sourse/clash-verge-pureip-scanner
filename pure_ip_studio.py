@@ -14,6 +14,7 @@ import io
 import json
 import os
 import queue
+import socket
 import shutil
 import subprocess
 import sys
@@ -39,7 +40,7 @@ for _p in (APP_DIR, BUNDLE_DIR):
 import pure_ip_scanner as scanner
 
 APP_TITLE = "PureIP Studio"
-APP_VERSION = "4.0"
+APP_VERSION = "5.6"
 _SCHEME = "http"
 _HOST = "127.0.0.1"
 
@@ -476,6 +477,63 @@ def import_or_update_for_client(output_yaml: str, client_info: dict) -> dict:
 # 2. 扫描引擎状态管理与 SSE 事件总线
 # =============================================================================
 
+def _pick_free_port(preferred: int = 0) -> int:
+    """尝试优先绑定 preferred，若被占用则由系统自动分配空闲本地端口。"""
+    if preferred:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind((_HOST, preferred))
+                return preferred
+        except OSError:
+            pass
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind((_HOST, 0))
+        return s.getsockname()[1]
+
+
+def _pick_free_ports(count: int, start_hint: int = 17900) -> list:
+    """一次性分配 count 个不冲突的本地空闲端口。"""
+    ports = []
+    used = set()
+    for i in range(count):
+        cand = start_hint + i
+        while True:
+            p = _pick_free_port(cand if cand not in used else 0)
+            if p not in used:
+                used.add(p)
+                ports.append(p)
+                break
+            cand = 0
+    return ports
+
+
+def _write_csv_report(csv_path: str, rows: list):
+    """统一写出 UTF-8 BOM CSV 报告文件。"""
+    with open(csv_path, "w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["订阅", "节点", "延迟(ms)", "出口IP", "国家", "ISP/组织", "风险分", "结论", "原因"])
+        for r in rows:
+            writer.writerow([
+                r.get("sub", ""), r.get("node", ""), r.get("delay", 0),
+                r.get("ip", "-"), r.get("country", "-"), r.get("isp", "-"),
+                r.get("risk", "-"), "PASS" if r.get("passed") else "FAIL", r.get("reason", ""),
+            ])
+
+
+def _stop_mihomo_safely(proc, temp_dir: str):
+    if proc:
+        try:
+            proc.terminate()
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    if temp_dir and os.path.isdir(temp_dir):
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
 class StudioController:
     def __init__(self):
         self.lock = threading.Lock()
@@ -489,6 +547,7 @@ class StudioController:
         self.selected_client_id = "auto"
 
         self.snapshot_path = os.path.join(APP_DIR, "last_scan_snapshot.json")
+        self.history_path = os.path.join(APP_DIR, "scan_history.json")
         self.state = {
             "phase": "idle",
             "status_text": "就绪 · 点击右上角「开始筛选」启动全自动纯净度实测",
@@ -524,8 +583,73 @@ class StudioController:
                 }
             with open(self.snapshot_path, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False)
+            # v5.2: 追加滚动扫描历史记录（保留最近 12 次）
+            self._append_history(payload)
         except Exception:
             pass
+
+    def _append_history(self, snap: dict):
+        try:
+            hist = self.load_history()
+            results = snap.get("results") or []
+            delays = [int(r.get("delay", 0)) for r in results if r.get("passed") and int(r.get("delay", 0) or 0) > 0]
+            ips = {r.get("ip") for r in results if r.get("passed") and r.get("ip") and r.get("ip") != "-"}
+            entry = {
+                "saved_at": snap.get("saved_at", ""),
+                "total": len(results),
+                "passed": int(snap.get("passed", 0)),
+                "unique_ips": len(ips),
+                "avg_delay": int(sum(delays) / len(delays)) if delays else 0,
+                "best_delay": min(delays) if delays else 0,
+                "mode": getattr(self, "last_scan_params", {}).get("mode", "standard"),
+            }
+            if hist and hist[-1].get("saved_at") == entry["saved_at"] and hist[-1].get("total") == entry["total"]:
+                hist[-1] = entry
+            else:
+                hist.append(entry)
+            hist = hist[-12:]
+            with open(self.history_path, "w", encoding="utf-8") as f:
+                json.dump(hist, f, ensure_ascii=False)
+        except Exception:
+            pass
+
+    def load_history(self) -> list:
+        if not os.path.isfile(self.history_path):
+            return []
+        try:
+            with open(self.history_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, list) else []
+        except Exception:
+            return []
+
+    def get_health_info(self) -> dict:
+        with self.lock:
+            active = self.resolve_active_client()
+            saved_at = self.state.get("saved_at", "")
+        mihomo_ok = False
+        try:
+            mihomo_ok = bool(find_mihomo_for_client(active))
+        except Exception:
+            pass
+        subs_cnt = len(self.list_active_subs())
+        ep_ok = False
+        try:
+            ns = argparse.Namespace(purity_api=None, fallback_api=None, delay_url=None)
+            p_api, f_api, _, _ = scanner.load_endpoints(APP_DIR, ns)
+            if not p_api and BUNDLE_DIR != APP_DIR:
+                p_api, f_api, _, _ = scanner.load_endpoints(BUNDLE_DIR, ns)
+            ep_ok = bool(p_api or f_api)
+        except Exception:
+            pass
+        return {
+            "client_ok": bool(active and active.get("data_dir") and os.path.isdir(active.get("data_dir"))),
+            "client_name": active.get("name", "未检测") if active else "未检测",
+            "mihomo_ok": mihomo_ok,
+            "subs_count": subs_cnt,
+            "endpoints_ok": ep_ok,
+            "saved_at": saved_at,
+        }
 
     def _load_snapshot(self):
         if not os.path.isfile(self.snapshot_path):
@@ -723,9 +847,9 @@ class StudioController:
                 profiles_dir = data_dir
 
             temp_dir = tempfile.mkdtemp(prefix="pureip_retry_")
-            api_port = 19098
+            api_port = _pick_free_port(19098)
             secret = "pureip-studio-secret"
-            worker_ports = [18000 + i for i in range(workers)]
+            worker_ports = _pick_free_ports(workers, 18000)
 
             self._emit_status(f"正在拉起复测内核（{len(targets)} 个节点，{workers} 通道）...", "preparing")
             cfg_yaml, prov_keys = scanner.build_temp_mihomo_config(
@@ -858,14 +982,7 @@ class StudioController:
 
             # 更新报告与聚合配置
             csv_path = os.path.join(APP_DIR, "purity_report.csv")
-            with open(csv_path, "w", encoding="utf-8-sig", newline="") as f:
-                writer = csv.writer(f)
-                writer.writerow(["订阅", "节点", "延迟(ms)", "出口IP", "国家", "ISP/组织", "风险分", "结论", "原因"])
-                for r in all_results:
-                    writer.writerow([
-                        r["sub"], r["node"], r["delay"], r["ip"], r["country"],
-                        r["isp"], r["risk"], "PASS" if r["passed"] else "FAIL", r["reason"]
-                    ])
+            _write_csv_report(csv_path, all_results)
 
             yaml_path = os.path.join(APP_DIR, "PureIP_Aggregate.yaml")
             import_res = None
@@ -897,17 +1014,7 @@ class StudioController:
             self._emit_status(f"复测失败：{e}", "error")
             self.broadcast("scan_done", {"phase": "error", "error": str(e), "retest": True})
         finally:
-            if mihomo_proc:
-                try:
-                    mihomo_proc.terminate()
-                    mihomo_proc.wait(timeout=3)
-                except Exception:
-                    try:
-                        mihomo_proc.kill()
-                    except Exception:
-                        pass
-            if temp_dir and os.path.isdir(temp_dir):
-                shutil.rmtree(temp_dir, ignore_errors=True)
+            _stop_mihomo_safely(mihomo_proc, temp_dir)
             with self.lock:
                 self.running = False
 
@@ -985,9 +1092,9 @@ class StudioController:
                 profiles_dir = data_dir
 
             temp_dir = tempfile.mkdtemp(prefix="pureip_studio_")
-            api_port = 19097
+            api_port = _pick_free_port(19097)
             secret = "pureip-studio-secret"
-            worker_ports = [17900 + i for i in range(workers)]
+            worker_ports = _pick_free_ports(workers, 17900)
 
             self._emit_status(f"正在拉起独立临时 Mihomo 内核（{len(subs)} 个订阅，{workers} 通道）...", "preparing")
             cfg_yaml, prov_keys = scanner.build_temp_mihomo_config(
@@ -1261,14 +1368,7 @@ class StudioController:
                 return
 
             csv_path = os.path.join(APP_DIR, "purity_report.csv")
-            with open(csv_path, "w", encoding="utf-8-sig", newline="") as f:
-                writer = csv.writer(f)
-                writer.writerow(["订阅", "节点", "延迟(ms)", "出口IP", "国家", "ISP/组织", "风险分", "结论", "原因"])
-                for r in results:
-                    writer.writerow([
-                        r["sub"], r["node"], r["delay"], r["ip"], r["country"],
-                        r["isp"], r["risk"], "PASS" if r["passed"] else "FAIL", r["reason"]
-                    ])
+            _write_csv_report(csv_path, results)
 
             total_passed = sum(len(v) for v in passed_by_sub.values())
             yaml_path = os.path.join(APP_DIR, "PureIP_Aggregate.yaml")
@@ -1303,17 +1403,7 @@ class StudioController:
             self._emit_status(f"运行失败：{e}", "error")
             self.broadcast("scan_done", {"phase": "error", "error": str(e)})
         finally:
-            if mihomo_proc:
-                try:
-                    mihomo_proc.terminate()
-                    mihomo_proc.wait(timeout=3)
-                except Exception:
-                    try:
-                        mihomo_proc.kill()
-                    except Exception:
-                        pass
-            if temp_dir and os.path.isdir(temp_dir):
-                shutil.rmtree(temp_dir, ignore_errors=True)
+            _stop_mihomo_safely(mihomo_proc, temp_dir)
             with self.lock:
                 self.running = False
 
@@ -1335,7 +1425,7 @@ class StudioController:
 
 
 # =============================================================================
-# 3. PureIP Studio v4.8 — "Aether" 极致简约空间玻璃风界面
+# 3. PureIP Studio v5.6 — "Aether" 极致简约空间玻璃风界面
 # =============================================================================
 
 STUDIO_HTML = r"""<!DOCTYPE html>
@@ -1343,7 +1433,7 @@ STUDIO_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>PureIP Studio · v4.8</title>
+<title>PureIP Studio · v5.6</title>
 <style>
   :root, [data-theme="dark"] {
     --bg: #06080D;
@@ -1966,6 +2056,81 @@ STUDIO_HTML = r"""<!DOCTYPE html>
   }
   .modal-foot { display: flex; justify-content: flex-end; gap: 8px; }
 
+  /* v5.0: 极简自定义滚动条 + 响应式窄屏优化 */
+  ::-webkit-scrollbar { width: 7px; height: 7px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: var(--hairline-strong); border-radius: 99px; }
+  ::-webkit-scrollbar-thumb:hover { background: var(--text-3); }
+  @media (max-width: 1180px) {
+    .brand-sub { display: none; }
+    .search-box { width: 170px; }
+    .search-box:focus { width: 205px; }
+    .legend-row { display: none; }
+  }
+
+  /* v5.1: 多选框与底部悬浮批量操作条 */
+  .chk-cell { width: 34px; text-align: center; padding: 0 4px !important; }
+  .row-chk { accent-color: var(--accent); width: 13.5px; height: 13.5px; cursor: pointer; vertical-align: middle; }
+  .batch-bar {
+    position: fixed; left: 50%; bottom: 22px; transform: translate(-50%, 16px);
+    display: flex; align-items: center; gap: 10px;
+    padding: 8px 14px; border-radius: 99px;
+    background: var(--surface-solid); border: 1px solid var(--accent);
+    box-shadow: 0 18px 48px -8px rgba(0, 0, 0, 0.55);
+    z-index: 75; opacity: 0; pointer-events: none;
+    transition: opacity 0.18s ease, transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .batch-bar.show { opacity: 1; pointer-events: auto; transform: translate(-50%, 0); }
+  .batch-cnt { font-size: 12px; font-weight: 650; color: var(--accent); padding: 0 6px; }
+  .batch-btn {
+    height: 26px; padding: 0 11px; border-radius: 99px;
+    border: 1px solid var(--hairline); background: var(--surface-elev);
+    color: var(--text); font-size: 11.5px; font-weight: 550; cursor: pointer;
+    transition: background 0.14s, border-color 0.14s, color 0.14s;
+  }
+  .batch-btn:hover { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+
+  /* v5.3: 重复 IP 微徽章 & 去重胶囊 */
+  .dup-badge {
+    display: inline-block; margin-left: 5px; padding: 0 5px; border-radius: 4px;
+    background: rgba(245, 158, 11, 0.14); color: var(--warn);
+    font-size: 9.5px; font-weight: 650; vertical-align: middle;
+  }
+  .top-badge {
+    display: inline-block; margin-left: 5px; padding: 0 5px; border-radius: 4px;
+    background: rgba(16, 185, 129, 0.16); color: var(--pass-bright);
+    font-size: 9.5px; font-weight: 650; vertical-align: middle;
+  }
+  .ins-icon-btn.active {
+    background: var(--pass-soft); border-color: rgba(16, 185, 129, 0.40); color: var(--pass-bright);
+  }
+
+  /* v5.4: 收藏星标 */
+  .star-btn {
+    background: none; border: none; padding: 0 3px; cursor: pointer;
+    font-size: 13px; line-height: 1; color: var(--text-3);
+    transition: transform 0.14s, color 0.14s;
+  }
+  .star-btn:hover { transform: scale(1.18); color: #FBBF24; }
+  .star-btn.on { color: #FBBF24; }
+
+  /* v5.5: 客户端弹窗自检栏 */
+  .health-strip {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    margin-top: 8px; padding: 7px 9px; border-radius: 9px;
+    background: var(--surface-elev); border: 1px solid var(--hairline);
+    font-size: 10.5px; color: var(--text-2);
+  }
+  .hl-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; margin-right: 4px; }
+  .hl-dot.ok { background: #10B981; box-shadow: 0 0 6px #10B981; }
+  .hl-dot.bad { background: #F43F5E; }
+
+  /* v5.0: 表格底栏延迟摘要 */
+  .ins-summary-chip {
+    font-size: 11px; color: var(--text-3); padding-left: 10px;
+    border-left: 1px solid var(--hairline); white-space: nowrap;
+  }
+
   .toast {
     position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%) translateY(12px);
     padding: 7px 14px; border-radius: 99px; background: var(--surface-solid);
@@ -2005,6 +2170,7 @@ STUDIO_HTML = r"""<!DOCTYPE html>
             <button class="ghost-btn" style="height:22px;padding:0 8px;font-size:11px;" id="refreshClientsBtn" type="button">重新检测</button>
           </div>
           <div id="clientList"></div>
+          <div class="health-strip" id="healthStrip">正在自检本地环境...</div>
           <div class="custom-row">
             <input class="input-clean" id="customDirInput" placeholder="自定义客户端配置目录..." />
             <button class="pill-btn" style="height:30px;border-radius:8px;" id="applyCustomDirBtn" type="button">应用</button>
@@ -2124,16 +2290,20 @@ STUDIO_HTML = r"""<!DOCTYPE html>
           <button class="tab active" data-filter="all" type="button">全部 <span class="tab-cnt tabular" id="cntAll">0</span></button>
           <button class="tab" data-filter="pass" type="button">纯净通过 <span class="tab-cnt tabular" id="cntPass">0</span></button>
           <button class="tab" data-filter="fail" type="button">已淘汰 <span class="tab-cnt tabular" id="cntFail">0</span></button>
+          <button class="tab" data-filter="starred" type="button">★ 收藏 <span class="tab-cnt tabular" id="cntStar">0</span></button>
         </div>
+        <span class="ins-summary-chip mono" id="insLatencySummary" style="display:none;"></span>
         <div class="region-chips" id="regionChips" style="display:none;"></div>
       </div>
       <div class="ins-right">
         <button class="retry-pill" id="retryTimeoutsBtn" type="button" style="display:none;" title="仅重新探测所有超时的节点">↻ 重测超时 <span class="tabular" id="timeoutCnt">0</span></button>
+        <button class="ins-icon-btn" id="uniqueIpBtn" type="button" title="去重：同出口 IP 仅保留最低延迟的一条">唯一IP</button>
         <button class="ins-icon-btn" id="analyticsBtn" type="button" title="打开延迟分布与地区纯净率洞察 (A)">洞察</button>
         <div class="pop-anchor">
           <button class="ins-icon-btn" id="exportBtn" type="button" title="批量复制或导出当前结果">导出 ▾</button>
           <div class="menu-pop" id="exportPop">
             <button class="menu-item" id="expCopyPureNames" type="button"><span>复制纯净节点名</span><span class="sub">按延迟</span></button>
+            <button class="menu-item" id="expCopyStarred" type="button"><span>复制收藏节点名</span><span class="sub">★</span></button>
             <button class="menu-item" id="expCopyFiltered" type="button"><span>复制当前列表</span><span class="sub">含IP/风险</span></button>
             <button class="menu-item" id="expDownloadCsv" type="button"><span>导出筛选 CSV</span><span class="sub">.csv</span></button>
           </div>
@@ -2148,13 +2318,15 @@ STUDIO_HTML = r"""<!DOCTYPE html>
       <table>
         <thead>
           <tr id="tableHeadRow">
-            <th class="sortable" data-sort="passed" style="width:96px;">判定<span class="sort-ind">↕</span></th>
-            <th class="sortable" data-sort="node" style="width:23%;">节点名称<span class="sort-ind">↕</span></th>
+            <th class="chk-cell"><input type="checkbox" class="row-chk" id="selectAllChk" title="全选当前筛选结果" /></th>
+            <th style="width:32px;padding:0 4px;"></th>
+            <th class="sortable" data-sort="passed" style="width:92px;">判定<span class="sort-ind">↕</span></th>
+            <th class="sortable" data-sort="node" style="width:20%;">节点名称<span class="sort-ind">↕</span></th>
             <th class="sortable" data-sort="sub" style="width:12%;">订阅源<span class="sort-ind">↕</span></th>
             <th class="sortable" data-sort="delay" style="width:78px;">延迟<span class="sort-ind">↕</span></th>
             <th style="width:136px;">真实出口 IP</th>
             <th class="sortable" data-sort="country" style="width:72px;">地区<span class="sort-ind">↕</span></th>
-            <th style="width:19%;">ISP / 组织</th>
+            <th style="width:16%;">ISP / 组织</th>
             <th class="sortable" data-sort="risk" style="width:108px;">风控分<span class="sort-ind">↕</span></th>
             <th>说明</th>
           </tr>
@@ -2286,6 +2458,15 @@ STUDIO_HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 
+<!-- v5.1 悬浮批量操作条 -->
+<div class="batch-bar" id="batchBar">
+  <span class="batch-cnt tabular" id="batchCnt">已选 0</span>
+  <button class="batch-btn" id="batchCopyNames" type="button">复制节点名</button>
+  <button class="batch-btn" id="batchCopyIps" type="button">复制 IP</button>
+  <button class="batch-btn" id="batchRetest" type="button" style="color:var(--accent);">↻ 批量复测</button>
+  <button class="batch-btn" id="batchClear" type="button">取消</button>
+</div>
+
 <div class="toast" id="toast"></div>
 
 <script>
@@ -2301,6 +2482,16 @@ STUDIO_HTML = r"""<!DOCTYPE html>
   let selectedRow = null;
   let allRows = [];
   let sortRebuildTimer = null;
+  let uniqueIpOnly = false;
+  let starredKeys = new Set();
+  try {
+    const rawS = JSON.parse(localStorage.getItem("pureip_starred_v5") || "[]");
+    if (Array.isArray(rawS)) starredKeys = new Set(rawS);
+  } catch {}
+  let selectedKeys = new Set();
+  let ipCounts = new Map();
+  let bestNodeKeys = new Set();
+  let scanHistory = [];
   let clients = [];
   let selectedClientId = "auto";
   let activeClient = null;
@@ -2586,9 +2777,32 @@ STUDIO_HTML = r"""<!DOCTYPE html>
     rebuildTable();
   }
 
+  function starId(r) { return `${r.sub || ""}|${r.node || ""}`; }
+  function saveStars() {
+    try { localStorage.setItem("pureip_starred_v5", JSON.stringify(Array.from(starredKeys))); } catch {}
+  }
+
+  function recomputeIpMeta() {
+    ipCounts.clear();
+    bestNodeKeys.clear();
+    const bestByCC = new Map();
+    for (const r of allRows) {
+      const ip = r.ip;
+      if (ip && ip !== "-") ipCounts.set(ip, (ipCounts.get(ip) || 0) + 1);
+      if (r.passed && r.country && r.country !== "-") {
+        const cc = r.country.toUpperCase();
+        const d = Number(r.delay) || 999999;
+        const cur = bestByCC.get(cc);
+        if (!cur || d < cur.d) bestByCC.set(cc, { d, k: starId(r) });
+      }
+    }
+    for (const v of bestByCC.values()) bestNodeKeys.add(v.k);
+  }
+
   function rowMatches(r) {
     if (currentFilter === "pass" && !r.passed) return false;
     if (currentFilter === "fail" && r.passed) return false;
+    if (currentFilter === "starred" && !starredKeys.has(starId(r))) return false;
     if (currentRegion && (r.country || "").toUpperCase() !== currentRegion) return false;
     if (searchQuery) {
       const hay = `${r.node} ${r.sub} ${r.ip} ${r.country} ${r.isp} ${r.reason}`.toLowerCase();
@@ -2606,12 +2820,20 @@ STUDIO_HTML = r"""<!DOCTYPE html>
     const riskPct = Number.isFinite(riskNum) ? Math.min(100, Math.max(4, riskNum * 1000)) : 0;
     const riskCol = !Number.isFinite(riskNum) ? "transparent" : riskNum <= 0.01 ? "var(--pass)" : riskNum <= 0.05 ? "var(--warn)" : "var(--fail)";
 
+    const sid = starId(r);
+    const isStar = starredKeys.has(sid);
+    const isChk = selectedKeys.has(sid);
+    const ipCnt = (r.ip && r.ip !== "-") ? (ipCounts.get(r.ip) || 1) : 1;
+    const isBest = bestNodeKeys.has(sid);
+
     tr.innerHTML = `
+      <td class="chk-cell"><input type="checkbox" class="row-chk" data-chk="${escapeHtml(sid)}" ${isChk ? "checked" : ""} /></td>
+      <td style="padding:0 4px;text-align:center;"><button class="star-btn ${isStar ? "on" : ""}" data-star="${escapeHtml(sid)}" type="button" title="${isStar ? "取消收藏" : "收藏此节点"}">${isStar ? "★" : "☆"}</button></td>
       <td><span class="verdict-pill ${r.passed ? "pass" : "fail"}">${r.passed ? "✓ 纯净" : "× 淘汰"}</span></td>
-      <td title="${escapeHtml(r.node)}" style="font-weight:500;">${escapeHtml(r.node)}</td>
+      <td title="${escapeHtml(r.node)}" style="font-weight:500;">${escapeHtml(r.node)}${isBest ? `<span class="top-badge" title="该地区最低延迟纯净节点">最快</span>` : ""}</td>
       <td style="color:var(--text-2);" title="${escapeHtml(r.sub)}">${escapeHtml(r.sub)}</td>
       <td class="mono ${latCls}">${escapeHtml(r.delay)}ms</td>
-      <td class="mono ip-cell" data-ip="${escapeHtml(r.ip)}" title="点击复制 IP">${escapeHtml(r.ip)}</td>
+      <td class="mono ip-cell" data-ip="${escapeHtml(r.ip)}" title="点击复制 IP">${escapeHtml(r.ip)}${ipCnt > 1 ? `<span class="dup-badge" title="共 ${ipCnt} 个节点共用此出口 IP">×${ipCnt}</span>` : ""}</td>
       <td>${r.country && r.country !== "-" ? `<span class="cc-pill">${escapeHtml(r.country)}</span>` : "-"}</td>
       <td style="color:var(--text-2);" title="${escapeHtml(r.isp)}">${escapeHtml(r.isp)}</td>
       <td class="mono">
@@ -2734,9 +2956,7 @@ STUDIO_HTML = r"""<!DOCTYPE html>
 
   $("dwCloseBtn").addEventListener("click", closeDetailDrawer);
   drawerMask.addEventListener("click", closeDetailDrawer);
-  document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && detailDrawer.classList.contains("open")) closeDetailDrawer();
-  });
+
 
   $("dwCopyIpInline").addEventListener("click", () => {
     if (!selectedRow || !selectedRow.ip || selectedRow.ip === "-") return;
@@ -2802,6 +3022,35 @@ STUDIO_HTML = r"""<!DOCTYPE html>
     hoveredRow = null;
   });
   tbody.addEventListener("click", (e) => {
+    const chk = e.target.closest(".row-chk");
+    if (chk) {
+      const id = chk.dataset.chk;
+      if (chk.checked) selectedKeys.add(id); else selectedKeys.delete(id);
+      updateBatchBar();
+      e.stopPropagation();
+      return;
+    }
+    const sb = e.target.closest(".star-btn");
+    if (sb) {
+      const id = sb.dataset.star;
+      if (starredKeys.has(id)) {
+        starredKeys.delete(id);
+        sb.classList.remove("on");
+        sb.textContent = "☆";
+        showToast("已取消收藏");
+      } else {
+        starredKeys.add(id);
+        sb.classList.add("on");
+        sb.textContent = "★";
+        showToast("已加入 ★ 收藏");
+      }
+      saveStars();
+      const starEl = $("cntStar");
+      if (starEl) starEl.textContent = String(allRows.filter((r) => starredKeys.has(starId(r))).length);
+      if (currentFilter === "starred") rebuildTable();
+      e.stopPropagation();
+      return;
+    }
     const td = e.target.closest(".ip-cell");
     if (td) {
       const ip = td.dataset.ip;
@@ -2825,9 +3074,27 @@ STUDIO_HTML = r"""<!DOCTYPE html>
     return tr;
   }
 
+  function updateBatchBar() {
+    const bar = $("batchBar");
+    const cnt = selectedKeys.size;
+    $("batchCnt").textContent = `已选 ${cnt}`;
+    bar.classList.toggle("show", cnt > 0);
+  }
+
   function rebuildTable() {
+    recomputeIpMeta();
     tbody.innerHTML = "";
-    const filtered = allRows.filter(rowMatches);
+    let filtered = allRows.filter(rowMatches);
+    if (uniqueIpOnly) {
+      const seenIps = new Map();
+      const dedup = [];
+      for (const r of filtered.slice().sort((a, b) => (Number(a.delay) || 999999) - (Number(b.delay) || 999999))) {
+        const ip = r.ip;
+        if (!ip || ip === "-") { dedup.push(r); continue; }
+        if (!seenIps.has(ip)) { seenIps.set(ip, true); dedup.push(r); }
+      }
+      filtered = dedup;
+    }
     const list = sortKey ? filtered.slice().sort(compareRows) : filtered.slice().reverse();
     const frag = document.createDocumentFragment();
     for (let i = 0; i < list.length; i++) {
@@ -2835,6 +3102,25 @@ STUDIO_HTML = r"""<!DOCTYPE html>
     }
     tbody.appendChild(frag);
     emptyState.style.display = list.length === 0 ? "grid" : "none";
+
+    // v5.4: 更新收藏计数
+    const starEl = $("cntStar");
+    if (starEl) starEl.textContent = String(allRows.filter((r) => starredKeys.has(starId(r))).length);
+
+    // v5.0: 更新过滤结果延迟摘要
+    const sumEl = $("insLatencySummary");
+    if (sumEl) {
+      const ds = list.map((r) => Number(r.delay) || 0).filter((d) => d > 0);
+      if (ds.length > 0) {
+        const best = Math.min(...ds);
+        const avg = Math.round(ds.reduce((a, b) => a + b, 0) / ds.length);
+        sumEl.textContent = `最低 ${best}ms · 均值 ${avg}ms`;
+        sumEl.style.display = "inline";
+      } else {
+        sumEl.style.display = "none";
+      }
+    }
+    updateBatchBar();
   }
 
   function appendRow(r) {
@@ -4108,11 +4394,51 @@ STUDIO_HTML = r"""<!DOCTYPE html>
       }).join("")}</tbody>
     </table>`;
 
+    // v5.6: 推荐主力节点 Top 5（纯净 + 唯一IP优先 + 低风险 + 低延迟）
+    const seenBestIp = new Set();
+    const topPicks = [];
+    const candPure = allRows.filter((r) => r.passed).slice().sort((a, b) => {
+      const ra = parseFloat(a.risk) || 0, rb = parseFloat(b.risk) || 0;
+      const sa = (Number(a.delay) || 9999) + ra * 15000;
+      const sb = (Number(b.delay) || 9999) + rb * 15000;
+      return sa - sb;
+    });
+    for (const r of candPure) {
+      if (r.ip && r.ip !== "-" && seenBestIp.has(r.ip)) continue;
+      if (r.ip && r.ip !== "-") seenBestIp.add(r.ip);
+      topPicks.push(r);
+      if (topPicks.length >= 5) break;
+    }
+    const topPicksHtml = topPicks.length ? `<table class="sub-stat-table">
+      <thead><tr><th>节点</th><th>地区</th><th>延迟</th><th>风险分</th></tr></thead>
+      <tbody>${topPicks.map((r) => `
+        <tr style="cursor:pointer;" data-pick-key="${escapeHtml(starId(r))}" title="点击定位详情并在地图高亮">
+          <td style="max-width:290px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(r.node)}</td>
+          <td class="mono">${escapeHtml(r.country)}</td>
+          <td class="mono lat-good">${escapeHtml(r.delay)}ms</td>
+          <td class="mono">${escapeHtml(r.risk)}</td>
+        </tr>`).join("")}</tbody>
+    </table>` : `<div style="color:var(--text-3);font-size:11.5px;">暂无纯净通过节点</div>`;
+
+    // v5.2: 历史扫描趋势
+    const histHtml = scanHistory.length ? `<table class="sub-stat-table">
+      <thead><tr><th>时间</th><th>纯净 / 总数</th><th>唯一 IP</th><th>最低 / 均值延迟</th></tr></thead>
+      <tbody>${scanHistory.slice().reverse().slice(0, 6).map((h) => `
+        <tr>
+          <td class="mono" style="color:var(--text-2);">${escapeHtml(h.saved_at)}</td>
+          <td class="mono" style="color:var(--pass-bright);">${h.passed} / ${h.total}</td>
+          <td class="mono">${h.unique_ips ?? "-"}</td>
+          <td class="mono">${h.best_delay ? h.best_delay + "ms" : "-"} / ${h.avg_delay ? h.avg_delay + "ms" : "-"}</td>
+        </tr>`).join("")}</tbody>
+    </table>` : `<div style="color:var(--text-3);font-size:11.5px;">完成首次扫描后将自动记录历史趋势</div>`;
+
     body.innerHTML = `
       <div class="an-card"><div class="an-title"><span>延迟分布直方图</span><span class="mono">${allRows.length} 节点</span></div>${latHtml}</div>
       <div class="an-card"><div class="an-title"><span>风控评分分布</span><span class="mono">${allRows.filter((r) => r.passed).length} 纯净</span></div>${riskHtml}</div>
+      <div class="an-card full"><div class="an-title"><span>推荐主力节点 Top 5（低风险 · 低延迟 · 唯一 IP）</span><span style="font-weight:400;color:var(--text-3);">点击直达详情与地图</span></div>${topPicksHtml}</div>
       <div class="an-card full"><div class="an-title"><span>地区纯净率排行 Top 8</span><span style="font-weight:400;color:var(--text-3);">点击条形直接筛选表格</span></div>${ccHtml}</div>
-      <div class="an-card full"><div class="an-title"><span>订阅源质量对比</span></div>${subTable}</div>`;
+      <div class="an-card full"><div class="an-title"><span>订阅源质量对比</span></div>${subTable}</div>
+      <div class="an-card full"><div class="an-title"><span>历史扫描趋势（最近 6 次）</span></div>${histHtml}</div>`;
   }
 
   $("analyticsBtn").addEventListener("click", () => {
@@ -4185,6 +4511,106 @@ STUDIO_HTML = r"""<!DOCTYPE html>
       }
     }
   });
+
+  // v5.1/v5.3/v5.4/v5.5/v5.6: 批量选择、去重唯一IP、收藏导出、健康自检、历史趋势
+  $("selectAllChk").addEventListener("change", (e) => {
+    const checked = e.target.checked;
+    tbody.querySelectorAll("input.row-chk").forEach((cb) => {
+      cb.checked = checked;
+      if (checked) selectedKeys.add(cb.dataset.chk);
+      else selectedKeys.delete(cb.dataset.chk);
+    });
+    updateBatchBar();
+  });
+  $("batchClear").addEventListener("click", () => {
+    selectedKeys.clear();
+    $("selectAllChk").checked = false;
+    tbody.querySelectorAll("input.row-chk").forEach((cb) => (cb.checked = false));
+    updateBatchBar();
+  });
+  $("batchCopyNames").addEventListener("click", () => {
+    const rows = allRows.filter((r) => selectedKeys.has(starId(r)));
+    if (!rows.length) return;
+    navigator.clipboard?.writeText(rows.map((r) => r.node).join("\n")).then(() => showToast(`已复制 ${rows.length} 个节点名`)).catch(() => {});
+  });
+  $("batchCopyIps").addEventListener("click", () => {
+    const ips = Array.from(new Set(allRows.filter((r) => selectedKeys.has(starId(r)) && r.ip && r.ip !== "-").map((r) => r.ip)));
+    if (!ips.length) { showToast("所选节点无有效出口 IP"); return; }
+    navigator.clipboard?.writeText(ips.join("\n")).then(() => showToast(`已复制 ${ips.length} 个出口 IP`)).catch(() => {});
+  });
+  $("batchRetest").addEventListener("click", async () => {
+    if (isScanning) { showToast("当前有任务正在运行"); return; }
+    const targets = allRows.filter((r) => selectedKeys.has(starId(r))).map((r) => ({ sub: r.sub, node: r.node }));
+    if (!targets.length) return;
+    const res = await fetch("/api/scan/retry-timeouts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        targets,
+        mode: scanMode,
+        workers: Math.min(targets.length, parseInt($("workersInput").value || "8", 10)),
+        max_risk: parseFloat($("riskInput").value || "0.01"),
+        max_delay: parseInt($("delayInput").value || "5000", 10),
+        auto_import: $("autoImportChk").checked,
+      }),
+    });
+    const j = await res.json();
+    if (!j.ok) showToast(j.error || "无法批量复测");
+    else showToast(`已启动 ${targets.length} 个节点批量复测`);
+  });
+
+  $("uniqueIpBtn").addEventListener("click", () => {
+    uniqueIpOnly = !uniqueIpOnly;
+    $("uniqueIpBtn").classList.toggle("active", uniqueIpOnly);
+    rebuildTable();
+    showToast(uniqueIpOnly ? "已开启：同出口 IP 仅保留最低延迟" : "已关闭：显示全部节点");
+  });
+
+  $("expCopyStarred").addEventListener("click", () => {
+    exportPop.classList.remove("open");
+    const list = allRows.filter((r) => starredKeys.has(starId(r)));
+    if (!list.length) { showToast("暂无收藏节点"); return; }
+    navigator.clipboard?.writeText(list.map((r) => r.node).join("\n")).then(() => showToast(`已复制 ${list.length} 个收藏节点名`)).catch(() => {});
+  });
+
+  analyticsModal.addEventListener("click", (e) => {
+    const pk = e.target.closest("[data-pick-key]");
+    if (!pk) return;
+    const r = allRows.find((x) => starId(x) === pk.dataset.pickKey);
+    if (r) {
+      analyticsModal.classList.remove("open");
+      openDetailDrawer(r);
+    }
+  });
+
+  async function refreshHealth() {
+    try {
+      const res = await fetch("/api/health");
+      const j = await res.json();
+      const h = j && j.health;
+      if (!h) return;
+      const el = $("healthStrip");
+      el.innerHTML = [
+        `<span><span class="hl-dot ${h.client_ok ? "ok" : "bad"}"></span>客户端目录</span>`,
+        `<span><span class="hl-dot ${h.mihomo_ok ? "ok" : "bad"}"></span>Mihomo 内核</span>`,
+        `<span><span class="hl-dot ${h.endpoints_ok ? "ok" : "bad"}"></span>检测接口</span>`,
+        `<span class="mono" style="color:var(--text-3);">${h.subs_count} 订阅</span>`,
+      ].join("");
+    } catch {}
+  }
+
+  async function refreshHistory() {
+    try {
+      const res = await fetch("/api/history");
+      const j = await res.json();
+      scanHistory = (j && Array.isArray(j.history)) ? j.history : [];
+    } catch {}
+  }
+
+  $("clientBtn").addEventListener("click", refreshHealth);
+  $("analyticsBtn").addEventListener("click", refreshHistory);
+  refreshHealth();
+  refreshHistory();
 
   setInterval(() => fetch("/api/heartbeat", { method: "POST" }).catch(() => {}), 3000);
   window.addEventListener("beforeunload", () => { try { navigator.sendBeacon("/api/bye", ""); } catch {} });
@@ -4269,6 +4695,14 @@ class StudioHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/subs":
             self._send_json({"ok": True, "subs": CONTROLLER.list_active_subs()})
+            return
+
+        if parsed.path == "/api/history":
+            self._send_json({"ok": True, "history": CONTROLLER.load_history()})
+            return
+
+        if parsed.path == "/api/health":
+            self._send_json({"ok": True, "health": CONTROLLER.get_health_info()})
             return
 
         if parsed.path == "/api/schedule/status":
