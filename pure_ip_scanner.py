@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -45,6 +46,140 @@ OTHER_EXCLUDE_RE = "|".join(f"(?:{pat.replace('(?i)', '')})" for _, pat in REGIO
 
 PRIMARY_API_ERRORS = []
 PRIMARY_ERR_LOCK = threading.Lock()
+DEFAULT_CACHE_TTL_SECONDS = 6 * 3600
+FALLBACK_CACHE_TTL_SECONDS = 30 * 60
+
+
+def pick_free_port(preferred: int = 0, host: str = "127.0.0.1") -> int:
+    """尝试优先绑定 preferred，若被占用则由系统自动分配空闲本地端口。"""
+    if preferred:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind((host, preferred))
+                return preferred
+        except OSError:
+            pass
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind((host, 0))
+        return s.getsockname()[1]
+
+
+def pick_free_ports(count: int, start_hint: int = 17900, host: str = "127.0.0.1", exclude=None) -> list:
+    """一次性分配 count 个不冲突的本地空闲端口。"""
+    ports = []
+    used = set(exclude or ())
+    for i in range(count):
+        cand = start_hint + i
+        while True:
+            p = pick_free_port(cand if cand not in used else 0, host=host)
+            if p not in used:
+                used.add(p)
+                ports.append(p)
+                break
+            cand = 0
+    return ports
+
+
+class IPPurityCache:
+    """按出口 IP 缓存纯净度检测结果（带 TTL、线程安全与同 IP 并发合并 Singleflight）。"""
+
+    def __init__(self, cache_path: str = "", ttl_seconds: int = DEFAULT_CACHE_TTL_SECONDS, enabled: bool = True):
+        self.cache_path = cache_path
+        self.ttl_seconds = max(60, int(ttl_seconds))
+        self.enabled = bool(enabled)
+        self._lock = threading.Lock()
+        self._inflight = {}
+        self._data = {}
+        self.hits = 0
+        self.misses = 0
+        if self.enabled and self.cache_path:
+            self._load()
+
+    def _load(self):
+        if not os.path.isfile(self.cache_path):
+            return
+        try:
+            with open(self.cache_path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if isinstance(raw, dict):
+                now = time.time()
+                for ip, entry in raw.items():
+                    if isinstance(entry, dict) and entry.get("expires_at", 0) > now and isinstance(entry.get("info"), dict):
+                        self._data[ip] = entry
+        except Exception:
+            pass
+
+    def save(self):
+        if not self.enabled or not self.cache_path:
+            return
+        try:
+            with self._lock:
+                now = time.time()
+                pruned = {ip: e for ip, e in self._data.items() if e.get("expires_at", 0) > now}
+            tmp_path = self.cache_path + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(pruned, f, ensure_ascii=False)
+            os.replace(tmp_path, self.cache_path)
+        except Exception:
+            pass
+
+    def clear(self):
+        with self._lock:
+            self._data.clear()
+            self.hits = 0
+            self.misses = 0
+        if self.cache_path and os.path.isfile(self.cache_path):
+            try:
+                os.remove(self.cache_path)
+            except OSError:
+                pass
+
+    def get_or_fetch(self, ip: str, fetcher):
+        if not self.enabled or not ip:
+            return fetcher(), False
+        now = time.time()
+        with self._lock:
+            entry = self._data.get(ip)
+            if entry and entry.get("expires_at", 0) > now:
+                self.hits += 1
+                info = dict(entry["info"])
+                info["cache_hit"] = True
+                return info, True
+            evt = self._inflight.get(ip)
+            if evt is None:
+                evt = threading.Event()
+                self._inflight[ip] = evt
+                is_leader = True
+            else:
+                is_leader = False
+
+        if not is_leader:
+            evt.wait(timeout=15.0)
+            with self._lock:
+                entry = self._data.get(ip)
+                if entry and entry.get("expires_at", 0) > time.time():
+                    self.hits += 1
+                    info = dict(entry["info"])
+                    info["cache_hit"] = True
+                    return info, True
+            return fetcher(), False
+
+        try:
+            info = fetcher()
+            if info and isinstance(info, dict):
+                ttl = self.ttl_seconds if info.get("source") == "primary" else min(self.ttl_seconds, FALLBACK_CACHE_TTL_SECONDS)
+                with self._lock:
+                    self.misses += 1
+                    self._data[ip] = {"expires_at": time.time() + ttl, "info": dict(info)}
+                res = dict(info)
+                res["cache_hit"] = False
+                return res, False
+            return info, False
+        finally:
+            with self._lock:
+                ev = self._inflight.pop(ip, None)
+                if ev:
+                    ev.set()
 
 
 def escape_re2(text: str) -> str:
@@ -309,8 +444,11 @@ def api_request(api_port: int, secret: str, method: str, path: str, body=None, t
 
 
 def build_temp_mihomo_config(subs, profiles_dir: str, temp_dir: str, api_port: int, secret: str, worker_ports, delay_url: str):
+    mixed_port = pick_free_port(worker_ports[0] - 1 if worker_ports[0] > 1024 else 0)
+    if mixed_port in worker_ports or mixed_port == api_port:
+        mixed_port = pick_free_port(0)
     lines = [
-        f"mixed-port: {worker_ports[0] - 1}",
+        f"mixed-port: {mixed_port}",
         "allow-lan: false",
         "mode: rule",
         "log-level: warning",
@@ -395,7 +533,7 @@ def parse_abuser_score(score_val) -> float:
     return float(m.group(1)) if m else 0.0
 
 
-def fetch_json_via_proxy(url: str, proxy_port: int, timeout: float = 8.0):
+def fetch_text_via_proxy(url: str, proxy_port: int, timeout: float = 8.0) -> str:
     proxy_addr = f"127.0.0.1:{proxy_port}"
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({"http": proxy_addr, "https": proxy_addr})
@@ -405,42 +543,82 @@ def fetch_json_via_proxy(url: str, proxy_port: int, timeout: float = 8.0):
         headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) ClashPureIPScanner/1.0"},
     )
     with opener.open(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8", errors="replace"))
+        return resp.read().decode("utf-8", errors="replace")
 
 
-def check_ip_purity_via_worker(proxy_port: int, primary_api: str, fallback_api: str, timeout: float = 8.0):
-    """通过指定 worker 端口实测出口 IP 纯净度。支持 ipapi.is 格式主源与 ip-api.com 格式备用源。"""
+def fetch_json_via_proxy(url: str, proxy_port: int, timeout: float = 8.0):
+    return json.loads(fetch_text_via_proxy(url, proxy_port, timeout=timeout))
+
+
+def resolve_exit_ip_via_worker(proxy_port: int, timeout: float = 5.0) -> str:
+    """通过极轻量、无配额限制的 trace 接口先获取节点真实出口 IP，用于缓存命中与去重。"""
+    try:
+        txt = fetch_text_via_proxy("https://www.cloudflare.com/cdn-cgi/trace", proxy_port, timeout=timeout)
+        for line in txt.splitlines():
+            if line.startswith("ip="):
+                ip = line.split("=", 1)[1].strip()
+                if ip:
+                    return ip
+    except Exception:
+        pass
+    try:
+        data = fetch_json_via_proxy("https://api.ipify.org?format=json", proxy_port, timeout=timeout)
+        if isinstance(data, dict) and data.get("ip"):
+            return str(data["ip"]).strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _query_purity_apis_via_worker(proxy_port: int, primary_api: str, fallback_api: str, timeout: float = 8.0):
+    """直接请求主备 IP 纯净度接口（含 429 指数退避重试）。"""
     if primary_api:
-        try:
-            data = fetch_json_via_proxy(primary_api, proxy_port, timeout=timeout)
-            if isinstance(data, dict) and data.get("ip") and not data.get("error"):
-                company = data.get("company") or {}
-                asn = data.get("asn") or {}
-                loc = data.get("location") or {}
-                c_score = parse_abuser_score(company.get("abuser_score"))
-                a_score = parse_abuser_score(asn.get("abuser_score"))
-                risk_score = max(c_score, a_score)
-                return {
-                    "source": "primary",
-                    "ip": data.get("ip", ""),
-                    "country": loc.get("country_code", ""),
-                    "isp": company.get("name") or asn.get("org") or "",
-                    "ip_type": company.get("type") or asn.get("type") or "",
-                    "is_datacenter": bool(data.get("is_datacenter", False)),
-                    "is_vpn": bool(data.get("is_vpn", False)),
-                    "is_proxy": bool(data.get("is_proxy", False)),
-                    "is_tor": bool(data.get("is_tor", False)),
-                    "is_abuser": bool(data.get("is_abuser", False)),
-                    "risk_score": risk_score,
-                }
-            else:
+        for attempt in range(2):
+            try:
+                data = fetch_json_via_proxy(primary_api, proxy_port, timeout=timeout)
+                if isinstance(data, dict) and data.get("ip") and not data.get("error"):
+                    company = data.get("company") or {}
+                    asn = data.get("asn") or {}
+                    loc = data.get("location") or {}
+                    c_score = parse_abuser_score(company.get("abuser_score"))
+                    a_score = parse_abuser_score(asn.get("abuser_score"))
+                    risk_score = max(c_score, a_score)
+                    return {
+                        "source": "primary",
+                        "ip": data.get("ip", ""),
+                        "country": loc.get("country_code", ""),
+                        "isp": company.get("name") or asn.get("org") or "",
+                        "ip_type": company.get("type") or asn.get("type") or "",
+                        "is_datacenter": bool(data.get("is_datacenter", False)),
+                        "is_vpn": bool(data.get("is_vpn", False)),
+                        "is_proxy": bool(data.get("is_proxy", False)),
+                        "is_tor": bool(data.get("is_tor", False)),
+                        "is_abuser": bool(data.get("is_abuser", False)),
+                        "risk_score": risk_score,
+                        "cache_hit": False,
+                    }
+                else:
+                    err_text = str(data)[:160]
+                    if attempt == 0 and ("429" in err_text or "limit" in err_text.lower() or "rate" in err_text.lower()):
+                        time.sleep(0.8)
+                        continue
+                    with PRIMARY_ERR_LOCK:
+                        if len(PRIMARY_API_ERRORS) < 3:
+                            PRIMARY_API_ERRORS.append(err_text)
+                    break
+            except urllib.error.HTTPError as e:
+                if e.code == 429 and attempt == 0:
+                    time.sleep(0.8)
+                    continue
                 with PRIMARY_ERR_LOCK:
                     if len(PRIMARY_API_ERRORS) < 3:
-                        PRIMARY_API_ERRORS.append(str(data)[:160])
-        except Exception as e:
-            with PRIMARY_ERR_LOCK:
-                if len(PRIMARY_API_ERRORS) < 3:
-                    PRIMARY_API_ERRORS.append(str(e)[:160])
+                        PRIMARY_API_ERRORS.append(str(e)[:160])
+                break
+            except Exception as e:
+                with PRIMARY_ERR_LOCK:
+                    if len(PRIMARY_API_ERRORS) < 3:
+                        PRIMARY_API_ERRORS.append(str(e)[:160])
+                break
 
     if fallback_api:
         try:
@@ -465,11 +643,53 @@ def check_ip_purity_via_worker(proxy_port: int, primary_api: str, fallback_api: 
                     "is_tor": False,
                     "is_abuser": False,
                     "risk_score": 0.02 if (is_hosting or is_proxy) else 0.0,
+                    "cache_hit": False,
                 }
         except Exception:
             pass
 
     return None
+
+
+def check_ip_purity_via_worker(
+    proxy_port: int,
+    primary_api: str,
+    fallback_api: str,
+    timeout: float = 8.0,
+    ip_cache: IPPurityCache = None,
+):
+    """通过指定 worker 端口实测出口 IP 纯净度。启用 ip_cache 时先轻量解析出口 IP 并命中缓存/并发合并。"""
+    if ip_cache is not None and ip_cache.enabled:
+        exit_ip = resolve_exit_ip_via_worker(proxy_port, timeout=min(5.0, timeout))
+        if exit_ip:
+            info, _ = ip_cache.get_or_fetch(
+                exit_ip,
+                lambda: _query_purity_apis_via_worker(proxy_port, primary_api, fallback_api, timeout=timeout),
+            )
+            return info
+    return _query_purity_apis_via_worker(proxy_port, primary_api, fallback_api, timeout=timeout)
+
+
+def deduplicate_passed_rows(rows: list, max_per_ip: int = 0) -> tuple:
+    """按出口 IP 去重：同一落地 IP 仅保留延迟最低的 max_per_ip 条通过节点，返回 (passed_by_sub, dropped_count)。"""
+    passed_rows = [r for r in rows if r.get("passed") or r.get("verdict") == "PASS"]
+    passed_rows.sort(key=lambda r: (float(r.get("risk_score") or r.get("risk") or 9.9), int(r.get("delay_ms") or r.get("delay") or 99999)))
+    ip_counts = {}
+    passed_by_sub = {}
+    dropped = 0
+    for r in passed_rows:
+        sub_name = r.get("subscription") or r.get("sub") or ""
+        node_name = r.get("orig_name") or r.get("node_name") or r.get("node") or ""
+        ip = (r.get("exit_ip") or r.get("ip") or "").strip()
+        if max_per_ip > 0 and ip and ip != "-":
+            cnt = ip_counts.get(ip, 0)
+            if cnt >= max_per_ip:
+                dropped += 1
+                continue
+            ip_counts[ip] = cnt + 1
+        if sub_name and node_name:
+            passed_by_sub.setdefault(sub_name, []).append(node_name)
+    return passed_by_sub, dropped
 
 
 def evaluate_purity(info: dict, mode: str, max_risk: float) -> tuple:
@@ -507,7 +727,7 @@ def evaluate_purity(info: dict, mode: str, max_risk: float) -> tuple:
         return False, "机房IP"
 
 
-def generate_aggregate_yaml(output_path: str, prov_keys, passed_by_sub: dict, delay_url: str):
+def generate_aggregate_yaml(output_path: str, prov_keys, passed_by_sub: dict, delay_url: str, profiles_dir: str = ""):
     """生成基于 proxy-providers 的动态聚合配置，包含规则模式全外网分流、地区分组、自动测速与故障转移。"""
     active_providers = []
     all_passed_prefixed = []
@@ -565,25 +785,51 @@ def generate_aggregate_yaml(output_path: str, prov_keys, passed_by_sub: dict, de
     ]
 
     active_keys = []
+    out_dir = os.path.dirname(os.path.abspath(output_path))
     for key, sub, orig_names in active_providers:
         active_keys.append(key)
         prefix = f"[{sub['name']}] "
         regex_filter = "^(" + "|".join(escape_re2(n) for n in orig_names) + ")$"
-        safe_path = f"./providers/pureip_{sub['uid'] or key}.yaml"
-        lines.extend([
-            f"  {key}:",
-            "    type: http",
-            f"    url: {json.dumps(sub['url'], ensure_ascii=False)}",
-            f"    path: {json.dumps(safe_path, ensure_ascii=False)}",
-            "    interval: 86400",
-            "    health-check:",
-            "      enable: true",
-            f"      url: {json.dumps(delay_url)}",
-            "      interval: 300",
-            "    override:",
-            f"      additional-prefix: {json.dumps(prefix, ensure_ascii=False)}",
-            f"    filter: {json.dumps(regex_filter, ensure_ascii=False)}",
-        ])
+        safe_filename = f"pureip_{sub['uid'] or key}.yaml"
+        safe_path = f"./providers/{safe_filename}"
+        sub_url = (sub.get("url") or "").strip()
+        if sub_url:
+            lines.extend([
+                f"  {key}:",
+                "    type: http",
+                f"    url: {json.dumps(sub_url, ensure_ascii=False)}",
+                f"    path: {json.dumps(safe_path, ensure_ascii=False)}",
+                "    interval: 86400",
+                "    health-check:",
+                "      enable: true",
+                f"      url: {json.dumps(delay_url)}",
+                "      interval: 300",
+                "    override:",
+                f"      additional-prefix: {json.dumps(prefix, ensure_ascii=False)}",
+                f"    filter: {json.dumps(regex_filter, ensure_ascii=False)}",
+            ])
+        else:
+            # 本地订阅无远程 URL，自动降级为 type: file 并同步快照到 providers 目录
+            if profiles_dir and sub.get("file"):
+                src_file = os.path.join(profiles_dir, sub["file"])
+                if os.path.isfile(src_file):
+                    dst_file = os.path.join(out_dir, "providers", safe_filename)
+                    try:
+                        _atomic_copy_file(src_file, dst_file)
+                    except Exception:
+                        pass
+            lines.extend([
+                f"  {key}:",
+                "    type: file",
+                f"    path: {json.dumps(safe_path, ensure_ascii=False)}",
+                "    health-check:",
+                "      enable: true",
+                f"      url: {json.dumps(delay_url)}",
+                "      interval: 300",
+                "    override:",
+                f"      additional-prefix: {json.dumps(prefix, ensure_ascii=False)}",
+                f"    filter: {json.dumps(regex_filter, ensure_ascii=False)}",
+            ])
 
     # 检测哪些地区组实际有匹配节点，避免 Mihomo 因空策略组报错
     active_region_groups = []
@@ -770,6 +1016,56 @@ def _atomic_copy_file(src_path: str, dst_path: str):
     tmp_path = dst_path + ".pureip.tmp"
     shutil.copy2(src_path, tmp_path)
     os.replace(tmp_path, dst_path)
+
+
+def trigger_mihomo_hot_reload(clash_dir: str, updated_yaml_path: str = "") -> bool:
+    """尝试读取运行中客户端的 external-controller 配置并触发 Mihomo 无缝热重载。"""
+    if not clash_dir or not os.path.isdir(clash_dir):
+        return False
+    controller = ""
+    secret = ""
+    for fname in ("clash-verge.yaml", "config.yaml", "verge.yaml"):
+        fpath = os.path.join(clash_dir, fname)
+        if not os.path.isfile(fpath):
+            continue
+        try:
+            with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                for raw in f:
+                    s = raw.strip()
+                    if not controller and s.startswith("external-controller:"):
+                        val = s.split(":", 1)[1].strip().strip("'\"")
+                        if val and ":" in val:
+                            controller = val
+                    elif not secret and s.startswith("secret:"):
+                        secret = s.split(":", 1)[1].strip().strip("'\"")
+        except OSError:
+            continue
+        if controller:
+            break
+    if not controller:
+        return False
+    try:
+        host_part, port_part = controller.rsplit(":", 1)
+        host = host_part.strip() or "127.0.0.1"
+        if host in ("0.0.0.0", "::"):
+            host = "127.0.0.1"
+        port = int(port_part.strip())
+        import http.client
+        conn = http.client.HTTPConnection(host, port, timeout=3.0)
+        headers = {"Content-Type": "application/json"}
+        if secret:
+            headers["Authorization"] = f"Bearer {secret}"
+        if updated_yaml_path and os.path.isfile(updated_yaml_path):
+            body = json.dumps({"path": os.path.abspath(updated_yaml_path)}).encode("utf-8")
+            conn.request("PUT", "/configs?force=true", body=body, headers=headers)
+            resp = conn.getresponse()
+            resp.read()
+            conn.close()
+            return 200 <= resp.status < 300
+        conn.close()
+    except Exception:
+        return False
+    return False
 
 
 def install_to_clash_verge(
@@ -1150,6 +1446,9 @@ def main():
     parser.add_argument("--max-risk", type=float, default=0.01, help="最大允许风险分 (默认 0.01)")
     parser.add_argument("--max-delay", type=int, default=5000, help="延迟测试超时毫秒数 (默认 5000)")
     parser.add_argument("--workers", type=int, default=8, help="并发检测线程数 (默认 8)")
+    parser.add_argument("--dedup-ip", type=int, default=0, help="同出口 IP 去重上限（0 表示不去重，如 1 或 2 表示每个落地 IP 仅保留延迟最低的 N 条线路）")
+    parser.add_argument("--no-cache", action="store_true", help="禁用出口 IP 纯净度本地缓存，强制重新查询检测源")
+    parser.add_argument("--cache-ttl", type=int, default=DEFAULT_CACHE_TTL_SECONDS, help="出口 IP 纯净度缓存有效期秒数 (默认 21600)")
     parser.add_argument("--out-dir", default=script_dir, help="报告与聚合配置输出目录")
     parser.add_argument("--interactive", action="store_true", help="交互式选择筛选模式")
     parser.add_argument("--install", action="store_true", help="自动更新已导入的节点文件或导入到 Clash Verge Rev")
@@ -1235,10 +1534,10 @@ def main():
     subs = parse_profiles_yaml(profiles_yaml)
     print(f"[1/5] 已读取 {len(subs)} 个远程订阅，内核路径：{mihomo_exe}")
 
-    api_port = 19097
+    api_port = pick_free_port(19097)
     secret = "pureip-scan-secret"
     worker_count = max(1, min(args.workers, 16))
-    worker_ports = [17900 + i for i in range(worker_count)]
+    worker_ports = pick_free_ports(worker_count, 17900, exclude={api_port})
 
     temp_dir = tempfile.mkdtemp(prefix="clash_pureip_")
     temp_cfg_path = os.path.join(temp_dir, "config.yaml")
@@ -1314,12 +1613,13 @@ def main():
         cand_map = {full_name: (sub_name, orig_name) for sub_name, orig_name, full_name in candidate_nodes}
         for key, sub in prov_keys:
             try:
+                hc_timeout = max(45.0, min(180.0, len(candidate_nodes) * 0.4 + 25.0))
                 api_request(
                     api_port,
                     secret,
                     "GET",
                     f"/providers/proxies/{key}/healthcheck?timeout={args.max_delay}&url={encoded_delay_url}",
-                    timeout=35.0,
+                    timeout=hc_timeout,
                 )
                 pinfo = api_request(api_port, secret, "GET", f"/providers/proxies/{key}", timeout=10.0)
                 for px in pinfo.get("proxies", []):
@@ -1345,6 +1645,11 @@ def main():
 
         print(f"[4/5] 测速完成：{len(alive_nodes)}/{len(candidate_nodes)} 个节点连通，开始实测出口 IP 纯净度（模式：{args.mode}）...")
 
+        ip_cache = IPPurityCache(
+            cache_path=os.path.join(script_dir, "ip_purity_cache.json"),
+            ttl_seconds=args.cache_ttl,
+            enabled=not args.no_cache,
+        )
         results = []
         results_lock = threading.Lock()
         done_count = [0]
@@ -1364,7 +1669,7 @@ def main():
 
                 try:
                     api_request(api_port, secret, "PUT", f"/proxies/{group_name}", {"name": full_name}, timeout=5.0)
-                    info = check_ip_purity_via_worker(port, primary_api, fallback_api, timeout=8.0)
+                    info = check_ip_purity_via_worker(port, primary_api, fallback_api, timeout=8.0, ip_cache=ip_cache)
                 except Exception:
                     info = None
 
@@ -1399,6 +1704,7 @@ def main():
         for t in threads:
             t.join()
 
+        ip_cache.save()
         results.sort(key=lambda r: (0 if r["verdict"] == "PASS" else 1, float(r["risk_score"] or 9.9), r["delay_ms"]))
 
         os.makedirs(args.out_dir, exist_ok=True)
@@ -1413,15 +1719,13 @@ def main():
             writer.writeheader()
             writer.writerows(results)
 
-        passed_by_sub = {}
-        for r in results:
-            if r["verdict"] == "PASS":
-                passed_by_sub.setdefault(r["subscription"], []).append(r["node_name"])
-
+        passed_by_sub, dedup_dropped = deduplicate_passed_rows(results, max_per_ip=max(0, args.dedup_ip))
         total_passed = sum(len(v) for v in passed_by_sub.values())
         yaml_path = os.path.join(args.out_dir, "PureIP_Aggregate.yaml")
 
-        print(f"\n[5/5] 筛选完成！共筛出 {total_passed} 个纯净 IP 节点（来自 {len(passed_by_sub)} 个订阅）：")
+        cache_note = f"（缓存命中 {ip_cache.hits} 次，实时查询 {ip_cache.misses} 次）" if ip_cache.enabled else ""
+        dedup_note = f"，同出口 IP 去重剔除 {dedup_dropped} 条" if dedup_dropped > 0 else ""
+        print(f"\n[5/5] 筛选完成！共筛出 {total_passed} 个纯净 IP 节点（来自 {len(passed_by_sub)} 个订阅）{cache_note}{dedup_note}：")
         for sname, nodes in passed_by_sub.items():
             print(f"  - {sname}: {len(nodes)} 个")
 
@@ -1429,7 +1733,7 @@ def main():
             print(f"\n[提示] 主检测源部分请求回退到了备用源，示例原因：{PRIMARY_API_ERRORS[0]}")
 
         if total_passed > 0:
-            generate_aggregate_yaml(yaml_path, prov_keys, passed_by_sub, delay_url)
+            generate_aggregate_yaml(yaml_path, prov_keys, passed_by_sub, delay_url, profiles_dir=profiles_dir)
             print(f"\n[完成] 动态聚合配置已生成：{yaml_path}")
             print(f"[完成] 实测明细报告已生成：{csv_path}")
             if args.install:
@@ -1445,7 +1749,11 @@ def main():
                     if backup_path:
                         print(f"[备份] 原 profiles.yaml 已备份至：{backup_path}")
                     if verge_running:
-                        print("[提示] Clash Verge Rev 正在运行，已跳过修改 profiles.yaml 防止冲突；在「订阅」中重新点击一下该配置（或下次启动）即可加载最新节点。")
+                        reloaded = trigger_mihomo_hot_reload(args.clash_dir, updated_targets[0]["path"])
+                        if reloaded:
+                            print("[热重载] 已通过本地控制接口自动重载 Mihomo 配置，无需手动重选订阅！")
+                        else:
+                            print("[提示] Clash Verge Rev 正在运行，已跳过修改 profiles.yaml 防止冲突；在「订阅」中重新点击一下该配置（或下次启动）即可加载最新节点。")
                     if args.silent:
                         append_schedule_history(
                             script_dir,

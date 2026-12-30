@@ -14,6 +14,7 @@ import io
 import json
 import os
 import queue
+import secrets
 import socket
 import shutil
 import subprocess
@@ -40,9 +41,10 @@ for _p in (APP_DIR, BUNDLE_DIR):
 import pure_ip_scanner as scanner
 
 APP_TITLE = "PureIP Studio"
-APP_VERSION = "5.6"
+APP_VERSION = "5.7"
 _SCHEME = "http"
 _HOST = "127.0.0.1"
+STUDIO_TOKEN = secrets.token_hex(24)
 
 
 # =============================================================================
@@ -419,13 +421,17 @@ def import_or_update_for_client(output_yaml: str, client_info: dict) -> dict:
                 except Exception:
                     pass
             if updated_paths:
+                reloaded = False
+                if client_info.get("running"):
+                    reloaded = scanner.trigger_mihomo_hot_reload(data_dir, updated_paths[0])
+                reload_note = "并已热重载生效" if reloaded else ""
                 return {
                     "status": "updated",
-                    "message": f"已原地热更新 {cname} 中的 {len(updated_paths)} 个已导入聚合配置",
+                    "message": f"已原地更新 {cname} 中的 {len(updated_paths)} 个已导入聚合配置{reload_note}",
                     "targets": updated_paths,
                 }
         if not client_info.get("running"):
-            scanner.install_to_clash_verge(output_yaml, data_dir, open_explorer_if_running=False, silent=True)
+            scanner.install_to_clash_verge(data_dir, output_yaml, silent=True)
             return {
                 "status": "registered",
                 "message": f"已自动注册为 {cname} 本地订阅「纯净IP动态聚合」",
@@ -478,33 +484,11 @@ def import_or_update_for_client(output_yaml: str, client_info: dict) -> dict:
 # =============================================================================
 
 def _pick_free_port(preferred: int = 0) -> int:
-    """尝试优先绑定 preferred，若被占用则由系统自动分配空闲本地端口。"""
-    if preferred:
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                s.bind((_HOST, preferred))
-                return preferred
-        except OSError:
-            pass
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind((_HOST, 0))
-        return s.getsockname()[1]
+    return scanner.pick_free_port(preferred, host=_HOST)
 
 
-def _pick_free_ports(count: int, start_hint: int = 17900) -> list:
-    """一次性分配 count 个不冲突的本地空闲端口。"""
-    ports = []
-    used = set()
-    for i in range(count):
-        cand = start_hint + i
-        while True:
-            p = _pick_free_port(cand if cand not in used else 0)
-            if p not in used:
-                used.add(p)
-                ports.append(p)
-                break
-            cand = 0
-    return ports
+def _pick_free_ports(count: int, start_hint: int = 17900, exclude=None) -> list:
+    return scanner.pick_free_ports(count, start_hint=start_hint, host=_HOST, exclude=exclude)
 
 
 def _write_csv_report(csv_path: str, rows: list):
@@ -545,6 +529,7 @@ class StudioController:
 
         self.clients = detect_proxy_clients()
         self.selected_client_id = "auto"
+        self.ip_cache = scanner.IPPurityCache(cache_path=os.path.join(APP_DIR, "ip_purity_cache.json"))
 
         self.snapshot_path = os.path.join(APP_DIR, "last_scan_snapshot.json")
         self.history_path = os.path.join(APP_DIR, "scan_history.json")
@@ -728,14 +713,15 @@ class StudioController:
     def broadcast(self, event_type: str, data: dict):
         payload = json.dumps({"type": event_type, "data": data}, ensure_ascii=False)
         with self.lock:
-            dead = []
-            for q in self.subscribers:
+            for q in list(self.subscribers):
                 try:
                     q.put_nowait(payload)
                 except queue.Full:
-                    dead.append(q)
-            for q in dead:
-                self.subscribers.remove(q)
+                    try:
+                        q.get_nowait()
+                        q.put_nowait(payload)
+                    except Exception:
+                        pass
 
     def list_active_subs(self) -> list:
         with self.lock:
@@ -986,16 +972,14 @@ class StudioController:
 
             yaml_path = os.path.join(APP_DIR, "PureIP_Aggregate.yaml")
             import_res = None
-            passed_by_sub_all = {}
-            for r in all_results:
-                if r.get("passed"):
-                    passed_by_sub_all.setdefault(r["sub"], []).append(r.get("orig_name") or r["node"])
+            dedup_ip = max(0, int(params.get("dedup_ip", 0) or 0))
+            passed_by_sub_all, _ = scanner.deduplicate_passed_rows(all_results, max_per_ip=dedup_ip)
 
             if total_passed > 0 and all_subs:
                 _, full_prov_keys = scanner.build_temp_mihomo_config(
                     all_subs, profiles_dir, temp_dir, api_port, secret, worker_ports[:1], delay_url
                 )
-                scanner.generate_aggregate_yaml(yaml_path, full_prov_keys, passed_by_sub_all, delay_url)
+                scanner.generate_aggregate_yaml(yaml_path, full_prov_keys, passed_by_sub_all, delay_url, profiles_dir=profiles_dir)
                 if auto_import:
                     import_res = import_or_update_for_client(yaml_path, client_info)
 
@@ -1064,6 +1048,8 @@ class StudioController:
             max_delay = int(params.get("max_delay", 5000))
             workers = max(1, min(16, int(params.get("workers", 8))))
             auto_import = bool(params.get("auto_import", True))
+            dedup_ip = max(0, int(params.get("dedup_ip", 0) or 0))
+            use_cache = bool(params.get("use_cache", True))
             data_dir = client_info.get("data_dir", "")
 
             if not data_dir or not os.path.isdir(data_dir):
@@ -1171,12 +1157,13 @@ class StudioController:
 
                 # 后台执行 healthcheck，同时每 0.25s 轮询已返回延迟的节点并实时推给地图
                 hc_done = threading.Event()
-                def _run_hc(qk=q_key):
+                hc_timeout = max(60.0, min(180.0, len(pre_names) * 0.4 + 30.0))
+                def _run_hc(qk=q_key, ht=hc_timeout):
                     try:
                         scanner.api_request(
                             api_port, secret, "GET",
                             f"/providers/proxies/{qk}/healthcheck?timeout={max_delay}&url={encoded_delay_url}",
-                            timeout=60.0,
+                            timeout=ht,
                         )
                     except Exception:
                         pass
@@ -1324,13 +1311,14 @@ class StudioController:
                         self._record_row(slot, row)
                         return row
 
-                    info = scanner.check_ip_purity_via_worker(port, primary_api, fallback_api, timeout=8.0)
+                    active_cache = self.ip_cache if use_cache else None
+                    info = scanner.check_ip_purity_via_worker(port, primary_api, fallback_api, timeout=8.0, ip_cache=active_cache)
                     if not info:
                         row = {
                             "sub": node["sub_name"], "sub_key": node["sub_key"],
                             "node": node["orig_name"], "orig_name": node["orig_name"],
                             "delay": node["delay"], "ip": "-", "country": "-", "isp": "-",
-                            "risk": "-", "passed": False, "reason": "出口探针超时",
+                            "risk": "-", "passed": False, "reason": "出口探针超时", "cache_hit": False,
                         }
                         self._record_row(slot, row)
                         return row
@@ -1347,20 +1335,22 @@ class StudioController:
                         "risk": f"{risk_val:.4f}" if isinstance(risk_val, (int, float)) else str(risk_val),
                         "passed": passed,
                         "reason": "纯净通过" if passed else reason,
+                        "cache_hit": bool(info.get("cache_hit", False)),
                     }
                     self._record_row(slot, row)
                     return row
                 finally:
                     slot_q.put(slot)
 
+            cache_hits_before = self.ip_cache.hits
             with ThreadPoolExecutor(max_workers=workers) as ex:
                 futs = [ex.submit(test_one, n) for n in all_nodes]
                 for f in as_completed(futs):
                     r = f.result()
                     if r:
                         results.append(r)
-                        if r["passed"]:
-                            passed_by_sub[r["sub"]].append(r.get("orig_name") or r["node"])
+            if use_cache:
+                self.ip_cache.save()
 
             if self.cancel_event.is_set():
                 self._emit_status("扫描已手动停止", "cancelled")
@@ -1370,18 +1360,26 @@ class StudioController:
             csv_path = os.path.join(APP_DIR, "purity_report.csv")
             _write_csv_report(csv_path, results)
 
+            passed_by_sub, dedup_dropped = scanner.deduplicate_passed_rows(results, max_per_ip=dedup_ip)
             total_passed = sum(len(v) for v in passed_by_sub.values())
             yaml_path = os.path.join(APP_DIR, "PureIP_Aggregate.yaml")
             import_res = None
+            run_cache_hits = max(0, self.ip_cache.hits - cache_hits_before)
+            extra_notes = []
+            if run_cache_hits > 0:
+                extra_notes.append(f"缓存命中 {run_cache_hits}")
+            if dedup_dropped > 0:
+                extra_notes.append(f"IP去重 -{dedup_dropped}")
+            note_suffix = (" · " + " / ".join(extra_notes)) if extra_notes else ""
 
             if total_passed > 0:
                 self._emit_status(f"正在生成纯净聚合配置（{total_passed} 个纯净节点）...", "preparing")
-                scanner.generate_aggregate_yaml(yaml_path, prov_keys, passed_by_sub, delay_url)
+                scanner.generate_aggregate_yaml(yaml_path, prov_keys, passed_by_sub, delay_url, profiles_dir=profiles_dir)
                 if auto_import:
                     import_res = import_or_update_for_client(yaml_path, client_info)
-                    final_msg = f"筛选完成 · {total_passed}/{total} 通过 · {import_res['message']}"
+                    final_msg = f"筛选完成 · {total_passed}/{total} 通过{note_suffix} · {import_res['message']}"
                 else:
-                    final_msg = f"筛选完成 · {total_passed}/{total} 通过 · 已保存至 PureIP_Aggregate.yaml"
+                    final_msg = f"筛选完成 · {total_passed}/{total} 通过{note_suffix} · 已保存至 PureIP_Aggregate.yaml"
             else:
                 final_msg = f"筛选完成 · 0/{total} 通过（可适当放宽风险阈值或切换标准模式）"
 
@@ -2200,6 +2198,7 @@ STUDIO_HTML = r"""<!DOCTYPE html>
           <div class="cfg-row"><span>并发通道数 (1–16)</span><input class="cfg-num" id="workersInput" type="number" min="1" max="16" value="8" /></div>
           <div class="cfg-row"><span>最大风控阈值</span><input class="cfg-num" id="riskInput" type="number" step="0.01" min="0" max="1" value="0.01" /></div>
           <div class="cfg-row"><span>初筛超时 (ms)</span><input class="cfg-num" id="delayInput" type="number" step="500" min="1000" max="15000" value="5000" /></div>
+          <div class="cfg-row"><span title="0 表示不去重；设为 1 或 2 时，同一出口 IP 仅保留延迟最低的 N 条线路">同 IP 去重上限 (0=关)</span><input class="cfg-num" id="dedupIpInput" type="number" step="1" min="0" max="10" value="0" /></div>
           <div class="cfg-row">
             <span>地图起点城市</span>
             <select class="cfg-select" id="originSelect">
@@ -2218,6 +2217,10 @@ STUDIO_HTML = r"""<!DOCTYPE html>
             </select>
           </div>
           <label class="cfg-check"><input type="checkbox" id="autoImportChk" checked /> 筛选完成后自动导入/原地更新配置</label>
+          <div class="cfg-row" style="margin-top:2px;">
+            <label class="cfg-check" style="margin:0;"><input type="checkbox" id="useCacheChk" checked /> 启用出口 IP 6h 缓存（提速防限流）</label>
+            <button class="sub-mini-act" id="clearCacheBtn" type="button">清空缓存</button>
+          </div>
           <div class="sub-list-box">
             <div class="sub-list-head">
               <span>检测订阅源（默认全选）</span>
@@ -2470,7 +2473,18 @@ STUDIO_HTML = r"""<!DOCTYPE html>
 <div class="toast" id="toast"></div>
 
 <script>
+window.__STUDIO_TOKEN__ = "__STUDIO_TOKEN_PLACEHOLDER__";
 (() => {
+  const _origFetch = window.fetch.bind(window);
+  window.fetch = (input, init = {}) => {
+    const url = typeof input === "string" ? input : (input && input.url) || "";
+    if (url.startsWith("/api/")) {
+      const headers = new Headers(init.headers || {});
+      if (window.__STUDIO_TOKEN__) headers.set("X-Studio-Token", window.__STUDIO_TOKEN__);
+      init = Object.assign({}, init, { headers });
+    }
+    return _origFetch(input, init);
+  };
   let isScanning = false;
   let scanMode = "standard";
   let currentFilter = "all";
@@ -2748,6 +2762,8 @@ STUDIO_HTML = r"""<!DOCTYPE html>
       workers: parseInt($("workersInput").value || "8", 10),
       max_risk: parseFloat($("riskInput").value || "0.01"),
       max_delay: parseInt($("delayInput").value || "5000", 10),
+      dedup_ip: parseInt(($("dedupIpInput") && $("dedupIpInput").value) || "0", 10),
+      use_cache: $("useCacheChk") ? $("useCacheChk").checked : true,
       auto_import: $("autoImportChk").checked,
       selected_subs: (availableSubs.length > 0 && selectedSubs.size < availableSubs.length) ? Array.from(selectedSubs) : [],
     };
@@ -4612,8 +4628,18 @@ STUDIO_HTML = r"""<!DOCTYPE html>
   refreshHealth();
   refreshHistory();
 
+  const clearCacheBtn = $("clearCacheBtn");
+  if (clearCacheBtn) {
+    clearCacheBtn.addEventListener("click", async () => {
+      try {
+        const res = await fetch("/api/cache/clear", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+        const j = await res.json();
+        if (j.ok) showToast("已清空出口 IP 纯净度缓存");
+      } catch {}
+    });
+  }
   setInterval(() => fetch("/api/heartbeat", { method: "POST" }).catch(() => {}), 3000);
-  window.addEventListener("beforeunload", () => { try { navigator.sendBeacon("/api/bye", ""); } catch {} });
+  window.addEventListener("beforeunload", () => { try { navigator.sendBeacon("/api/bye?token=" + encodeURIComponent(window.__STUDIO_TOKEN__ || ""), ""); } catch {} });
 })();
 </script>
 </body>
@@ -4651,13 +4677,24 @@ class StudioHandler(BaseHTTPRequestHandler):
         except Exception:
             return {}
 
+    def _check_auth(self, parsed) -> bool:
+        token = self.headers.get("X-Studio-Token", "")
+        if not token:
+            qs = urllib.parse.parse_qs(parsed.query)
+            token = (qs.get("token") or [""])[0]
+        if not secrets.compare_digest(token, STUDIO_TOKEN):
+            self._send_json({"ok": False, "error": "forbidden"}, code=403)
+            return False
+        return True
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/":
-            raw = STUDIO_HTML.encode("utf-8")
+            raw = STUDIO_HTML.replace("__STUDIO_TOKEN_PLACEHOLDER__", STUDIO_TOKEN, 1).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(raw)
             return
@@ -4719,7 +4756,14 @@ class StudioHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
+        if not self._check_auth(parsed):
+            return
         body = self._read_json()
+
+        if parsed.path == "/api/cache/clear":
+            CONTROLLER.ip_cache.clear()
+            self._send_json({"ok": True})
+            return
 
         if parsed.path == "/api/heartbeat":
             CONTROLLER.last_heartbeat = time.time()
