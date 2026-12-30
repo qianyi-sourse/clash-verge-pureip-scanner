@@ -43,7 +43,7 @@ from core.diff import compute_scan_diff, write_csv_report as _write_csv_report
 from core.web_assets import load_web_asset, render_studio_index
 
 APP_TITLE = "PureIP Studio"
-APP_VERSION = "6.1"
+APP_VERSION = "6.3"
 _SCHEME = "http"
 _HOST = "127.0.0.1"
 STUDIO_TOKEN = secrets.token_hex(24)
@@ -1507,8 +1507,9 @@ STUDIO_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>PureIP Studio · v6.1</title>
+<title>PureIP Studio · v6.3</title>
 <link rel="stylesheet" href="/static/custom.css" />
+<script src="/static/globe_radar.js?v=632"></script>
 <script>
   (function() {
     var mode = "system";
@@ -1602,7 +1603,7 @@ STUDIO_HTML = r"""<!DOCTYPE html>
 
   .shell {
     display: grid;
-    grid-template-rows: 54px 348px 1fr;
+    grid-template-rows: 54px 432px 1fr;
     gap: 14px;
     height: 100vh;
     padding: 14px 20px 18px;
@@ -1611,7 +1612,7 @@ STUDIO_HTML = r"""<!DOCTYPE html>
     transition: grid-template-rows 0.28s cubic-bezier(0.22, 1, 0.36, 1);
   }
   .shell.stage-compact {
-    grid-template-rows: 54px 152px 1fr;
+    grid-template-rows: 54px 156px 1fr;
   }
 
   .glass {
@@ -1744,86 +1745,272 @@ STUDIO_HTML = r"""<!DOCTYPE html>
     box-shadow: 0 1px 0 rgba(255,255,255,0.28) inset, 0 8px 24px -6px rgba(244,63,94,0.55);
   }
 
-  /* ---- 2. 视觉主角：全球实时点阵世界地图遥测舞台（348px 固定高度，零抖动） ---- */
+  /* ---- 2. 视觉主角：Northstar 风格 3D 全球飞行雷达指挥中心 ---- */
   .hero-stage {
     position: relative;
+    display: grid;
+    grid-template-columns: 1fr 276px;
     height: 100%;
-    min-height: 152px;
+    min-height: 156px;
     overflow: hidden;
     contain: strict;
   }
-  .stage-toggle-btn {
-    pointer-events: auto;
-    display: inline-flex; align-items: center; gap: 5px;
-    height: 24px; padding: 0 9px; border-radius: 99px;
-    border: 1px solid var(--hairline); background: var(--surface-elev);
-    color: var(--text-2); font-size: 10.5px; font-weight: 550; cursor: pointer;
-    transition: background 0.14s, color 0.14s, border-color 0.14s;
-    backdrop-filter: blur(8px);
+  .shell.stage-compact .hero-stage { grid-template-columns: 1fr; }
+  .shell.stage-compact .telemetry-rail { display: none; }
+  @media (max-width: 1040px) {
+    .hero-stage { grid-template-columns: 1fr; }
+    .telemetry-rail { display: none; }
   }
-  .stage-toggle-btn:hover { background: var(--surface-hover); color: var(--text); border-color: var(--hairline-strong); }
-  .shell.stage-compact .hud-top { top: 10px; }
-  .shell.stage-compact .hud-bottom { bottom: 8px; }
-  .shell.stage-compact .metric-v { font-size: 19px; }
+
+  .globe-viewport {
+    position: relative;
+    overflow: hidden;
+    background: #02060d;
+  }
+  [data-theme="light"] .globe-viewport { background: #e6f0fb; }
+
+  #globeWebGL {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+    pointer-events: none;
+    z-index: 1;
+  }
   #worldCanvas {
     position: absolute;
     inset: 0;
     width: 100%;
     height: 100%;
     display: block;
-    cursor: default;
+    cursor: grab;
+    z-index: 2;
   }
+  .speed-seg {
+    display: inline-flex; align-items: center; padding: 2px; border-radius: 7px;
+    background: rgba(15, 23, 42, 0.55); border: 1px solid rgba(148, 163, 184, 0.16);
+  }
+  [data-theme="light"] .speed-seg { background: rgba(255, 255, 255, 0.72); border-color: rgba(15, 23, 42, 0.12); }
+  .spd-btn {
+    height: 20px; padding: 0 6px; border: none; border-radius: 5px;
+    background: transparent; color: var(--text-3); font-size: 10px; font-weight: 600;
+    cursor: pointer; transition: all 0.14s;
+  }
+  .spd-btn.active { background: rgba(16, 185, 129, 0.2); color: #34D399; }
+  [data-theme="light"] .spd-btn.active { color: #059669; }
 
-  .hud-top {
-    position: absolute; top: 14px; left: 18px; right: 18px;
-    display: flex; align-items: flex-start; justify-content: space-between;
+  .radar-topbar {
+    position: absolute; top: 0; left: 0; right: 0; height: 42px;
+    padding: 0 14px;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    background: rgba(6, 13, 27, 0.72);
+    border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+    backdrop-filter: blur(10px);
+    z-index: 6;
+  }
+  [data-theme="light"] .radar-topbar {
+    background: rgba(255, 255, 255, 0.82);
+    border-bottom-color: rgba(15, 23, 42, 0.1);
+  }
+  .radar-brand { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .live-pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    height: 20px; padding: 0 7px; border-radius: 99px;
+    font-size: 9.5px; font-weight: 700; letter-spacing: 0.08em;
+    background: rgba(239, 68, 68, 0.18); border: 1px solid rgba(239, 68, 68, 0.48);
+    color: #FB7185; flex-shrink: 0;
+  }
+  .live-pill.idle {
+    background: rgba(16, 185, 129, 0.14); border-color: rgba(16, 185, 129, 0.4);
+    color: #34D399;
+  }
+  .live-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; box-shadow: 0 0 8px currentColor; }
+  .radar-title { font-size: 12px; font-weight: 700; letter-spacing: 0.02em; color: var(--text); white-space: nowrap; }
+  .mission-clock { font-size: 10.5px; color: var(--text-3); white-space: nowrap; }
+
+  .cam-presets { display: flex; align-items: center; gap: 4px; }
+  .cam-btn {
+    height: 24px; padding: 0 9px; border-radius: 7px;
+    border: 1px solid rgba(148, 163, 184, 0.18); background: rgba(15, 23, 42, 0.45);
+    color: var(--text-2); font-size: 10.5px; font-weight: 550; cursor: pointer;
+    transition: all 0.14s; white-space: nowrap;
+  }
+  [data-theme="light"] .cam-btn { background: rgba(255, 255, 255, 0.7); border-color: rgba(15, 23, 42, 0.12); }
+  .cam-btn:hover { color: var(--text); border-color: rgba(148, 163, 184, 0.42); }
+  .cam-btn.active {
+    color: #34D399; background: rgba(16, 185, 129, 0.16);
+    border-color: rgba(16, 185, 129, 0.58);
+    box-shadow: 0 0 12px -2px rgba(16, 185, 129, 0.35);
+  }
+  [data-theme="light"] .cam-btn.active { color: #059669; background: rgba(16, 185, 129, 0.14); border-color: rgba(5, 150, 105, 0.5); }
+
+  .radar-top-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .stage-toggle-btn {
+    pointer-events: auto;
+    display: inline-flex; align-items: center; gap: 5px;
+    height: 24px; padding: 0 9px; border-radius: 7px;
+    border: 1px solid var(--hairline); background: var(--surface-elev);
+    color: var(--text-2); font-size: 10.5px; font-weight: 550; cursor: pointer;
+    transition: background 0.14s, color 0.14s, border-color 0.14s;
+    backdrop-filter: blur(8px);
+  }
+  .stage-toggle-btn:hover { background: var(--surface-hover); color: var(--text); border-color: var(--hairline-strong); }
+
+  .radar-status-sub {
+    position: absolute; top: 50px; left: 14px; right: 64px;
+    display: flex; align-items: center; gap: 7px;
     pointer-events: none; z-index: 4;
   }
-  .hud-status { display: flex; align-items: center; gap: 9px; max-width: 54%; }
   .phase-dot {
-    width: 8px; height: 8px; border-radius: 50%; background: var(--text-3);
+    width: 7px; height: 7px; border-radius: 50%; background: var(--text-3);
     flex-shrink: 0; transition: background 0.2s, box-shadow 0.2s;
   }
-  .phase-dot.scanning { background: var(--accent); box-shadow: 0 0 0 4px var(--accent-soft), 0 0 12px var(--accent); }
-  .phase-dot.done { background: var(--pass-bright); box-shadow: 0 0 0 4px var(--pass-soft); }
-  .phase-dot.error { background: var(--fail); box-shadow: 0 0 0 4px var(--fail-soft); }
+  .phase-dot.scanning { background: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft), 0 0 10px var(--accent); }
+  .phase-dot.done { background: var(--pass-bright); box-shadow: 0 0 0 3px var(--pass-soft); }
+  .phase-dot.error { background: var(--fail); box-shadow: 0 0 0 3px var(--fail-soft); }
   .status-line {
-    font-size: 12.5px; color: var(--text-2);
+    font-size: 11.5px; color: var(--text-2);
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
 
-  .hud-metrics { display: flex; align-items: baseline; gap: 22px; }
-  .metric { display: flex; flex-direction: column; align-items: flex-end; min-width: 54px; }
-  .metric-k { font-size: 10.5px; color: var(--text-3); letter-spacing: 0.03em; margin-bottom: 1px; }
-  .metric-v { font-size: 22px; font-weight: 550; letter-spacing: -0.03em; line-height: 1.05; transition: text-shadow 0.25s; }
-  .metric-v.pass { color: var(--pass-bright); }
-  .metric-v.fail { color: var(--fail-bright); }
-  .metric-v.rate { color: var(--accent-indigo); }
-  .metric-v.glow-pass { text-shadow: 0 0 16px rgba(16, 185, 129, 0.7); }
-  .metric-v.glow-fail { text-shadow: 0 0 16px rgba(244, 63, 94, 0.6); }
+  .radar-zoom-stack {
+    position: absolute; right: 12px; bottom: 40px; z-index: 6;
+    display: flex; flex-direction: column; gap: 5px;
+  }
+  .zoom-btn {
+    width: 28px; height: 28px; border-radius: 8px;
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    background: rgba(8, 16, 32, 0.72); color: var(--text);
+    font-size: 14px; font-weight: 600; cursor: pointer;
+    display: grid; place-items: center; backdrop-filter: blur(8px);
+    transition: border-color 0.14s, background 0.14s, color 0.14s;
+  }
+  [data-theme="light"] .zoom-btn { background: rgba(255, 255, 255, 0.85); border-color: rgba(15, 23, 42, 0.14); }
+  .zoom-btn:hover { border-color: rgba(16, 185, 129, 0.6); color: #34D399; }
 
   .hud-bottom {
-    position: absolute; left: 18px; right: 18px; bottom: 11px;
-    display: flex; align-items: center; justify-content: space-between;
-    pointer-events: none; z-index: 4; font-size: 11px; color: var(--text-3);
+    position: absolute; left: 14px; right: 14px; bottom: 10px;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    pointer-events: none; z-index: 5; font-size: 10.5px; color: var(--text-3);
   }
+  .radar-coords {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 3px 8px; border-radius: 6px;
+    background: rgba(6, 13, 27, 0.65); border: 1px solid rgba(148, 163, 184, 0.16);
+    color: var(--text-2); font-size: 10.5px; white-space: nowrap;
+  }
+  [data-theme="light"] .radar-coords { background: rgba(255, 255, 255, 0.82); border-color: rgba(15, 23, 42, 0.1); }
+  .radar-hint { opacity: 0.72; letter-spacing: 0.02em; white-space: nowrap; }
   .active-probes {
-    display: flex; align-items: center; gap: 6px;
-    max-width: 62%; overflow: hidden; height: 22px;
+    display: flex; align-items: center; gap: 5px;
+    max-width: 44%; overflow: hidden; height: 22px;
   }
   .probe-chip {
     display: inline-flex; align-items: center; gap: 5px;
-    height: 22px; padding: 0 8px; border-radius: 99px;
-    background: var(--surface-elev); border: 1px solid var(--hairline);
-    color: var(--text-2); font-size: 10.5px; white-space: nowrap;
-    max-width: 170px; overflow: hidden; text-overflow: ellipsis;
+    height: 20px; padding: 0 7px; border-radius: 99px;
+    background: rgba(8, 16, 32, 0.72); border: 1px solid rgba(148, 163, 184, 0.2);
+    color: var(--text-2); font-size: 10px; white-space: nowrap;
+    max-width: 150px; overflow: hidden; text-overflow: ellipsis;
   }
+  [data-theme="light"] .probe-chip { background: rgba(255, 255, 255, 0.88); }
   .probe-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--accent); flex-shrink: 0; }
 
-  .hud-right-foot { display: flex; align-items: center; gap: 16px; }
-  .legend-row { display: flex; align-items: center; gap: 12px; }
-  .legend-chip { display: inline-flex; align-items: center; gap: 5px; }
-  .legend-dot { width: 6px; height: 6px; border-radius: 50%; }
+  /* ---- 右侧遥测指挥栏（Northstar Flight Telemetry） ---- */
+  .telemetry-rail {
+    display: flex; flex-direction: column; gap: 8px;
+    padding: 10px;
+    background: rgba(8, 15, 30, 0.92);
+    border-left: 1px solid rgba(148, 163, 184, 0.14);
+    overflow: hidden;
+    z-index: 5;
+  }
+  [data-theme="light"] .telemetry-rail {
+    background: rgba(248, 250, 252, 0.96);
+    border-left-color: rgba(15, 23, 42, 0.1);
+  }
+  .t-card {
+    border-radius: 11px; padding: 9px 10px;
+    background: rgba(13, 23, 42, 0.82);
+    border: 1px solid rgba(148, 163, 184, 0.14);
+  }
+  [data-theme="light"] .t-card {
+    background: rgba(255, 255, 255, 0.94);
+    border-color: rgba(15, 23, 42, 0.09);
+  }
+  .t-card-head {
+    display: flex; align-items: center; justify-content: space-between;
+    margin-bottom: 7px;
+  }
+  .t-label {
+    font-size: 9.5px; font-weight: 700; letter-spacing: 0.09em;
+    text-transform: uppercase; color: var(--text-3);
+  }
+  .t-online {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 1px 6px; border-radius: 99px;
+    font-size: 9px; font-weight: 700; letter-spacing: 0.06em;
+    background: rgba(16, 185, 129, 0.15); border: 1px solid rgba(16, 185, 129, 0.4);
+    color: #34D399;
+  }
+  #radarScopeCanvas {
+    width: 100%; height: 84px; display: block;
+    border-radius: 8px; margin-bottom: 8px;
+    border: 1px solid rgba(16, 185, 129, 0.25);
+    background: #04130f;
+  }
+  .t-hero-row {
+    display: flex; align-items: baseline; justify-content: space-between;
+    margin-bottom: 6px;
+  }
+  .t-hero-val {
+    font-size: 24px; font-weight: 700; line-height: 1; letter-spacing: -0.02em;
+    color: #34D399; transition: text-shadow 0.25s;
+  }
+  [data-theme="light"] .t-hero-val { color: #059669; }
+  .t-hero-val.glow-pass { text-shadow: 0 0 14px rgba(16, 185, 129, 0.75); }
+  .t-mini-pair { font-size: 10.5px; color: var(--text-3); display: flex; gap: 8px; }
+  .t-mini-pair b { color: var(--text); font-weight: 600; }
+  .t-mini-pair b.fail { color: var(--fail-bright); }
+  .t-grid-2 {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 6px;
+    padding: 6px 0; border-top: 1px solid rgba(148, 163, 184, 0.1);
+    border-bottom: 1px solid rgba(148, 163, 184, 0.1);
+    margin-bottom: 7px;
+  }
+  .t-kv-v { font-size: 14px; font-weight: 650; color: var(--text); margin-top: 1px; }
+  .t-kv-v.rate { color: #38BDF8; }
+  .seg-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
+  .seg-bar { display: grid; grid-template-columns: repeat(16, 1fr); gap: 2px; height: 7px; }
+  .seg-cell { border-radius: 2px; background: rgba(148, 163, 184, 0.16); transition: background 0.2s; }
+  .seg-cell.on { background: #10B981; box-shadow: 0 0 6px rgba(16, 185, 129, 0.45); }
+
+  .t-waypoint {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .t-wp-main { min-width: 0; }
+  .t-wp-city {
+    font-size: 12.5px; font-weight: 650; color: var(--text);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px;
+  }
+  .t-wp-eta { text-align: right; flex-shrink: 0; }
+  .t-wp-eta-val { font-size: 13.5px; font-weight: 700; color: #34D399; margin-top: 1px; }
+  [data-theme="light"] .t-wp-eta-val { color: #059669; }
+
+  .t-card.priority {
+    background: linear-gradient(135deg, rgba(245, 158, 11, 0.16) 0%, rgba(180, 83, 9, 0.08) 100%);
+    border-color: rgba(245, 158, 11, 0.42);
+  }
+  .t-card.priority .t-label { color: #FBBF24; }
+  [data-theme="light"] .t-card.priority .t-label { color: #B45309; }
+  .t-prio-btn {
+    width: 26px; height: 26px; border-radius: 7px; flex-shrink: 0;
+    border: 1px solid rgba(245, 158, 11, 0.48); background: rgba(245, 158, 11, 0.15);
+    color: #FBBF24; font-size: 13px; cursor: pointer; display: grid; place-items: center;
+    transition: background 0.14s, transform 0.12s;
+  }
+  [data-theme="light"] .t-prio-btn { color: #B45309; }
+  .t-prio-btn:hover { background: rgba(245, 158, 11, 0.28); transform: scale(1.05); }
 
   .map-tooltip {
     position: absolute; pointer-events: none; z-index: 12;
@@ -2353,43 +2540,111 @@ STUDIO_HTML = r"""<!DOCTYPE html>
     </div>
   </header>
 
-  <!-- 2. 视觉主角：全球实时点阵世界地图遥测舞台 -->
+  <!-- 2. 视觉主角：Northstar 风格 3D 全球飞行雷达指挥中心 -->
   <section class="glass hero-stage" id="stageWrap">
-    <canvas id="worldCanvas"></canvas>
+    <div class="globe-viewport" id="globeViewport">
+      <canvas id="globeWebGL"></canvas>
+      <canvas id="worldCanvas"></canvas>
 
-    <div class="hud-top">
-      <div class="hud-status">
-        <span class="phase-dot" id="phaseDot"></span>
-        <span class="status-line" id="statusMsg">就绪 · 点击右上角「开始筛选」在全球地图上实时追踪节点纯净度</span>
-        <button class="stage-toggle-btn" id="stageToggleBtn" type="button" title="切换地图紧凑/展开视图">收起</button>
-      </div>
-      <div class="hud-metrics">
-        <div class="metric"><span class="metric-k">待测</span><span class="metric-v tabular" id="kpiTotal">0</span></div>
-        <div class="metric"><span class="metric-k">纯净通过</span><span class="metric-v pass tabular" id="kpiPass">0</span></div>
-        <div class="metric"><span class="metric-k">风控淘汰</span><span class="metric-v fail tabular" id="kpiFail">0</span></div>
-        <div class="metric"><span class="metric-k">通过率</span><span class="metric-v rate tabular" id="kpiRate">0%</span></div>
-      </div>
-    </div>
-
-    <div class="hud-bottom">
-      <div class="active-probes" id="activeProbes"></div>
-      <div class="hud-right-foot">
-        <div class="legend-row">
-          <span class="legend-chip"><span class="legend-dot" style="background:#F59E0B;"></span>延迟测速</span>
-          <span class="legend-chip"><span class="legend-dot" style="background:#38BDF8;"></span>纯净探测</span>
-          <span class="legend-chip"><span class="legend-dot" style="background:#10B981;"></span>纯净信标</span>
-          <span class="legend-chip"><span class="legend-dot" style="background:#F43F5E;"></span>淘汰/超时</span>
+      <div class="radar-topbar">
+        <div class="radar-brand">
+          <span class="live-pill idle" id="liveBadge"><span class="live-dot"></span><span id="liveBadgeText">STANDBY</span></span>
+          <span class="radar-title">PureIP Radar Command</span>
+          <span class="mission-clock mono" id="missionElapsed">00:00:00</span>
         </div>
-        <span class="mono" id="progressText">0 / 0</span>
+        <div class="cam-presets" id="camPresets">
+          <button class="cam-btn active" data-cam="orbit" type="button">Global Orbit</button>
+          <button class="cam-btn" data-cam="chase" type="button">Probe Chase</button>
+          <button class="cam-btn" data-cam="polar" type="button">Polar</button>
+          <button class="cam-btn" data-cam="priority" type="button">Priority Hub</button>
+        </div>
+        <div class="radar-top-right">
+          <div class="speed-seg" id="speedSeg" title="指挥中心动效与地球自转倍速">
+            <button class="spd-btn active" data-spd="1" type="button">1x</button>
+            <button class="spd-btn" data-spd="3" type="button">3x</button>
+            <button class="spd-btn" data-spd="6" type="button">6x</button>
+          </div>
+          <button class="stage-toggle-btn" id="mapModeBtn" type="button" title="切换 3D 立体地球 / 2D 平面地图">3D 地球</button>
+          <button class="stage-toggle-btn" id="stageToggleBtn" type="button" title="切换地图紧凑/展开视图">收起</button>
+        </div>
       </div>
+
+      <div class="radar-status-sub">
+        <span class="phase-dot" id="phaseDot"></span>
+        <span class="status-line" id="statusMsg">就绪 · 点击右上角「开始筛选」在 3D 全球飞行雷达上实时追踪节点纯净度</span>
+      </div>
+
+      <div class="radar-zoom-stack">
+        <button class="zoom-btn" id="zoomInBtn" type="button" title="放大">+</button>
+        <button class="zoom-btn" id="zoomOutBtn" type="button" title="缩小">−</button>
+        <button class="zoom-btn" id="zoomResetBtn" type="button" title="视角复位">⌖</button>
+      </div>
+
+      <div class="hud-bottom">
+        <div class="radar-coords mono" id="globeCoords">⌖ 31.23°N 121.47°E</div>
+        <div class="radar-hint" id="radarHint">Drag to orbit · Scroll to zoom</div>
+        <div class="active-probes" id="activeProbes"></div>
+      </div>
+
+      <div class="map-tooltip" id="mapTooltip">
+        <div id="ttTitle"></div>
+        <div class="map-tooltip-sub" id="ttSub"></div>
+      </div>
+      <div class="stage-progress"><div class="stage-progress-bar" id="progressFill"></div></div>
     </div>
 
-    <div class="map-tooltip" id="mapTooltip">
-      <div id="ttTitle"></div>
-      <div class="map-tooltip-sub" id="ttSub"></div>
-    </div>
+    <!-- 右侧 Flight Telemetry 遥测侧边栏 -->
+    <aside class="telemetry-rail" id="telemetryRail">
+      <div class="t-card">
+        <div class="t-card-head">
+          <span class="t-label">Scan Telemetry</span>
+          <span class="t-online"><span class="live-dot"></span>ONLINE</span>
+        </div>
+        <canvas id="radarScopeCanvas" width="246" height="84"></canvas>
+        <div class="t-label">Pure Nodes Verified</div>
+        <div class="t-hero-row">
+          <span class="t-hero-val tabular" id="kpiPass">0</span>
+          <div class="t-mini-pair tabular">
+            <span>待测 <b id="kpiTotal">0</b></span>
+            <span>淘汰 <b class="fail" id="kpiFail">0</b></span>
+          </div>
+        </div>
+        <div class="t-grid-2">
+          <div>
+            <div class="t-label">Avg Delay</div>
+            <div class="t-kv-v mono" id="kpiAvgDelay">-- ms</div>
+          </div>
+          <div>
+            <div class="t-label">Pass Rate</div>
+            <div class="t-kv-v rate tabular" id="kpiRate">0%</div>
+          </div>
+        </div>
+        <div class="seg-head">
+          <span class="t-label">Scan Progress</span>
+          <span class="mono" style="font-size:10px;color:var(--text-2);" id="progressText">0 / 0</span>
+        </div>
+        <div class="seg-bar" id="segBar"></div>
+      </div>
 
-    <div class="stage-progress"><div class="stage-progress-bar" id="progressFill"></div></div>
+      <div class="t-card t-waypoint">
+        <div class="t-wp-main">
+          <div class="t-label">▸ Active Target</div>
+          <div class="t-wp-city" id="nextTargetName">待命中 · Standby</div>
+        </div>
+        <div class="t-wp-eta">
+          <div class="t-label">Latency</div>
+          <div class="t-wp-eta-val mono" id="nextTargetDelay">--</div>
+        </div>
+      </div>
+
+      <div class="t-card priority t-waypoint">
+        <div class="t-wp-main">
+          <div class="t-label">★ Priority Node</div>
+          <div class="t-wp-city" id="priorityNodeName">等待最优纯净节点...</div>
+        </div>
+        <button class="t-prio-btn" id="focusPriorityBtn" type="button" title="在 3D 地球上定位最优纯净节点">⌖</button>
+      </div>
+    </aside>
   </section>
 
   <!-- 3. 编辑感节点检视列表 -->
@@ -3392,6 +3647,19 @@ window.__STUDIO_TOKEN__ = "__STUDIO_TOKEN_PLACEHOLDER__";
     const pct = c.total > 0 ? Math.min(100, (c.done / c.total) * 100) : 0;
     progressFill.style.width = `${pct.toFixed(1)}%`;
     progressText.textContent = `${c.done} / ${c.total}`;
+    // 同步右侧分段块状进度条与平均延迟
+    const segCells = document.querySelectorAll("#segBar .seg-cell");
+    if (segCells.length) {
+      const lit = Math.round((pct / 100) * segCells.length);
+      segCells.forEach((el, idx) => el.classList.toggle("on", idx < lit));
+    }
+    const avgEl = $("kpiAvgDelay");
+    if (avgEl) {
+      const passedDelays = allRows.filter((r) => r.passed && Number(r.delay) > 0).map((r) => Number(r.delay));
+      avgEl.textContent = passedDelays.length
+        ? `${Math.round(passedDelays.reduce((a, b) => a + b, 0) / passedDelays.length)} ms`
+        : "-- ms";
+    }
   }
 
   // 定时任务弹窗
@@ -3539,31 +3807,202 @@ window.__STUDIO_TOKEN__ = "__STUDIO_TOKEN_PLACEHOLDER__";
   });
 
   // =========================================================================
-  // 全球点阵世界地图 + 实时高空贝塞尔航线动效引擎（60 FPS HiDPI Canvas 2D）
+  // 3D 全球立体飞行雷达地球 + 2D 平面双模引擎（零外部依赖 · 低内存 · 60 FPS Canvas 2D）
   // =========================================================================
   const WORLD_COLS = 112, WORLD_ROWS = 48;
   const LON_MIN = -168.0, LON_MAX = 180.0, LAT_MIN = -56.0, LAT_MAX = 76.0;
+  const DEG2RAD = Math.PI / 180;
   const WORLD_B64 = "AAAAAH//AAAAAA/gAAAAAPgAH/4AAAAD///AAD/veA8P/AAPgH/////w////54fgAD////////7////xh8AAf////////n////4HgAD////////8eD///8AAAPP//////MAAD///4AAMR//////wAAAH///wABz//////+AAAAP///AAA///////4AAAA///+AAH///////gAAAD//+AAAf//////8AAAAP//gAAHi//////EAAAAf/8AAAcBf////EgAAAB//wAAAfAf///+SAAAAD/+AAAH8B////4gAAAAH/wAAAf/3////gAAAAAPxAAAD//vf//+AAAAAA+AAAAP/++f//wAAAAAB4QAAB//9+P/+AAAAAABsAAAH///wfPAAAAAAABwAAAf//uA4eEAAAAAABgAAB///gDB4AAAAAAACMAAH///AMBgAAAAAAAF+AAP//8AAAGAAAAAAAH+AAf//wAAAAAAAAAAAf8AAB/+AAEMAAAAAAAD/4AAH/wAAZwAAAAAAAP/wAAf+AAAjCAAAAAAA//wAA/4AABADAAAAAAB//gAD/gAAAACAAAAAAH/+AAP+AAAAAAAAAAAAf/wAA/5AAAAEAAAAAAAf+AAD/kAAAB+AAAAAAA/4AAP8wAAAf4AAAAAAH/gAA/iAAAH/wAAAAAAf8AAB+IAAAf/gAAAAAB/AAAHwAAAB/+AAAAAAH8AAAfAAAAH/4AAAAAAfgAAA4AAAAffgAAAAAB8AAAAAAAAAAeAAAAAAHgAAAAAAAAAAACAAAAA8AAAAAAAAAAAAQAAAADgAAAAAAAAAAACAAAAAOAAAAAAAAAAAAAAAAAAwAAAAAAAAAAAAAAAAADAAAAAAAAAAAAAAAAAAGAAAAAAAAAAAAA";
 
-  // 解码点阵世界地图（零外部依赖，离线秒开）
+  // 解码点阵世界地图并预计算 3D 单位球面 Float32Array（仅占 ~16KB 内存）
   const landDots = [];
+  let landXYZ = new Float32Array(0);
   (() => {
     const bin = atob(WORLD_B64);
     let bitIdx = 0;
+    const xyz = [];
     for (let r = 0; r < WORLD_ROWS; r++) {
       for (let c = 0; c < WORLD_COLS; c++) {
         const byte = bin.charCodeAt(bitIdx >> 3);
         const on = (byte >> (7 - (bitIdx & 7))) & 1;
         if (on) {
-          landDots.push({
-            u: (c + 0.5) / WORLD_COLS,
-            v: (r + 0.5) / WORLD_ROWS,
-          });
+          const u = (c + 0.5) / WORLD_COLS;
+          const v = (r + 0.5) / WORLD_ROWS;
+          landDots.push({ u, v });
+          const lonRad = (LON_MIN + u * (LON_MAX - LON_MIN)) * DEG2RAD;
+          const latRad = (LAT_MAX - v * (LAT_MAX - LAT_MIN)) * DEG2RAD;
+          const cosLat = Math.cos(latRad);
+          xyz.push(cosLat * Math.sin(lonRad), Math.sin(latRad), cosLat * Math.cos(lonRad));
         }
         bitIdx++;
       }
     }
+    landXYZ = new Float32Array(xyz);
   })();
+
+  // 3D / 2D 视图模式与 3D 地球相机状态
+  const MAP_MODE_KEY = "pureip_map_mode_v6";
+  let mapMode = (localStorage.getItem(MAP_MODE_KEY) === "2d") ? "2d" : "3d";
+  const mapModeBtn = $("mapModeBtn");
+  function syncMapModeBtn() {
+    if (!mapModeBtn) return;
+    mapModeBtn.textContent = mapMode === "3d" ? "3D 地球" : "2D 平面";
+    mapModeBtn.title = mapMode === "3d"
+      ? "当前：3D 立体雷达地球（拖拽旋转 · 滚轮缩放 · 双击复位）· 点击切换 2D 平面"
+      : "当前：2D 平面地图 · 点击切换 3D 立体雷达地球";
+  }
+  syncMapModeBtn();
+  if (mapModeBtn) {
+    mapModeBtn.addEventListener("click", () => {
+      mapMode = mapMode === "3d" ? "2d" : "3d";
+      localStorage.setItem(MAP_MODE_KEY, mapMode);
+      syncMapModeBtn();
+    });
+  }
+
+  const globe = {
+    yaw: -115 * DEG2RAD,      // 初始面向亚太/太平洋航线主视区
+    pitch: 24 * DEG2RAD,
+    zoom: 1.0,
+    velYaw: 0,
+    velPitch: 0,
+    dragging: false,
+    dragMoved: false,
+    lastX: 0,
+    lastY: 0,
+    lastInteract: 0,
+    targetYaw: null,
+    targetPitch: null,
+    // 当前帧缓存三角函数与球心/半径
+    sinY: 0, cosY: 1, sinP: 0, cosP: 1, cx: 0, cy: 0, R: 120,
+  };
+
+  function lonLatToXYZ(lon, lat) {
+    const lr = lon * DEG2RAD;
+    const pr = lat * DEG2RAD;
+    const cp = Math.cos(pr);
+    return { x: cp * Math.sin(lr), y: Math.sin(pr), z: cp * Math.cos(lr) };
+  }
+
+  function updateGlobeCamera(now) {
+    if (!globe.dragging) {
+      if (globe.targetYaw !== null && globe.targetPitch !== null) {
+        let dy = globe.targetYaw - globe.yaw;
+        while (dy > Math.PI) dy -= Math.PI * 2;
+        while (dy < -Math.PI) dy += Math.PI * 2;
+        const dp = globe.targetPitch - globe.pitch;
+        globe.yaw += dy * 0.09;
+        globe.pitch += dp * 0.09;
+        if (Math.abs(dy) < 0.004 && Math.abs(dp) < 0.004) {
+          globe.targetYaw = null;
+          globe.targetPitch = null;
+        }
+      } else {
+        globe.yaw += globe.velYaw;
+        globe.pitch += globe.velPitch;
+        globe.velYaw *= 0.92;
+        globe.velPitch *= 0.92;
+        // 无拖拽且未悬停信标时按当前倍速（1x/3x/6x）平滑自转
+        if (!hoveredRegion && !hoveredRow && (now - globe.lastInteract > 1200)) {
+          globe.yaw -= (isScanning ? 0.0028 : 0.0020) * orbitSpeedMul;
+        }
+      }
+    }
+    globe.pitch = Math.max(-1.12, Math.min(1.12, globe.pitch));
+    if (globe.yaw > Math.PI) globe.yaw -= Math.PI * 2;
+    if (globe.yaw < -Math.PI) globe.yaw += Math.PI * 2;
+
+    globe.sinY = Math.sin(globe.yaw);
+    globe.cosY = Math.cos(globe.yaw);
+    globe.sinP = Math.sin(globe.pitch);
+    globe.cosP = Math.cos(globe.pitch);
+    globe.cx = cw * 0.5;
+    globe.cy = ch * 0.5 + 8;
+    const baseR = Math.max(92, Math.min(cw * 0.34, (ch - 56) * 0.45));
+    globe.R = baseR * globe.zoom;
+  }
+
+  function projectXYZ(x, y, z, alt = 0) {
+    // 绕 Y 轴（经度 yaw）再绕 X 轴（俯仰 pitch）
+    const x1 = x * globe.cosY + z * globe.sinY;
+    const z1 = -x * globe.sinY + z * globe.cosY;
+    const y2 = y * globe.cosP - z1 * globe.sinP;
+    const z2 = y * globe.sinP + z1 * globe.cosP;
+    const rad = globe.R * (1 + alt);
+    return {
+      x: globe.cx + x1 * rad,
+      y: globe.cy - y2 * rad,
+      z: z2,
+      visible: z2 >= -0.02,
+    };
+  }
+
+  function project3D(lon, lat, alt = 0) {
+    const lr = lon * DEG2RAD;
+    const pr = lat * DEG2RAD;
+    const cp = Math.cos(pr);
+    return projectXYZ(cp * Math.sin(lr), Math.sin(pr), cp * Math.cos(lr), alt);
+  }
+
+  // 球面大圆插值点（含抛物线高空抬升），零额外数组分配
+  function sampleGreatCircle3D(v0, v1, t, maxLift) {
+    let dot = v0.x * v1.x + v0.y * v1.y + v0.z * v1.z;
+    dot = Math.max(-0.9999, Math.min(0.9999, dot));
+    const omega = Math.acos(dot);
+    let sx, sy, sz;
+    if (omega < 0.001) {
+      sx = v0.x; sy = v0.y; sz = v0.z;
+    } else {
+      const sinO = Math.sin(omega);
+      const w0 = Math.sin((1 - t) * omega) / sinO;
+      const w1 = Math.sin(t * omega) / sinO;
+      sx = v0.x * w0 + v1.x * w1;
+      sy = v0.y * w0 + v1.y * w1;
+      sz = v0.z * w0 + v1.z * w1;
+    }
+    const alt = maxLift * 4 * t * (1 - t);
+    return projectXYZ(sx, sy, sz, alt);
+  }
+
+  function drawArc3D(v0, v1, frac, maxLift, strokeStyle, lineWidth, alpha, glowColor = null, glowBlur = 0, dashed = false) {
+    const steps = 24;
+    const maxT = Math.max(0.03, Math.min(1, frac));
+    ctx.save();
+    ctx.strokeStyle = strokeStyle;
+    ctx.lineWidth = lineWidth;
+    ctx.globalAlpha = alpha;
+    ctx.lineCap = "round";
+    if (dashed) ctx.setLineDash([4, 4]);
+    if (glowColor && glowBlur > 0) {
+      ctx.shadowColor = glowColor;
+      ctx.shadowBlur = glowBlur;
+    }
+    let penDown = false;
+    ctx.beginPath();
+    for (let i = 0; i <= steps; i++) {
+      const t = (i / steps) * maxT;
+      const pt = sampleGreatCircle3D(v0, v1, t, maxLift);
+      // 弧线高空抬升允许略微绕过球面边缘（z > -0.22 仍可见）
+      const vis = pt.z > -0.18 || (pt.x - globe.cx) ** 2 + (pt.y - globe.cy) ** 2 > globe.R * globe.R * 0.96;
+      if (vis) {
+        if (!penDown) { ctx.moveTo(pt.x, pt.y); penDown = true; }
+        else ctx.lineTo(pt.x, pt.y);
+      } else {
+        penDown = false;
+      }
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function focusGlobeOnGeo(lon, lat) {
+    if (mapMode !== "3d" || globe.dragging) return;
+    const pt = project3D(lon, lat, 0);
+    if (pt.z < 0.28) {
+      globe.targetYaw = -lon * DEG2RAD;
+      globe.targetPitch = Math.max(-0.85, Math.min(0.85, lat * DEG2RAD * 0.72));
+    }
+  }
 
   // 全球国家 / 区域坐标字典 [lon, lat, 中文名]
   const COUNTRY_GEO = {
@@ -3734,17 +4173,258 @@ window.__STUDIO_TOKEN__ = "__STUDIO_TOKEN_PLACEHOLDER__";
     toggleRegionFilter(btn.dataset.cc);
   });
 
+  const globeViewportEl = $("globeViewport") || $("stageWrap");
+  const webglCanvas = $("globeWebGL");
+  const glGlobe = (window.PureIPWebGLGlobe && webglCanvas && window.PureIPWebGLGlobe.init(webglCanvas)) ? window.PureIPWebGLGlobe : null;
+  let orbitSpeedMul = 1;
+  let lastFrameTs = 0;
+  let simNow = 0;
+  document.querySelectorAll("#speedSeg .spd-btn").forEach((b) => {
+    b.addEventListener("click", () => {
+      orbitSpeedMul = Number(b.dataset.spd) || 1;
+      document.querySelectorAll("#speedSeg .spd-btn").forEach((x) => x.classList.toggle("active", x === b));
+      // 立即生效，无需等待交互冷却
+      globe.lastInteract = 0;
+      if (activeCamPreset === "orbit" || activeCamPreset === "polar") {
+        globe.targetYaw = null;
+        globe.targetPitch = null;
+      }
+    });
+  });
   function resizeCanvas() {
-    const rect = $("stageWrap").getBoundingClientRect();
-    cw = Math.max(520, rect.width);
-    ch = Math.max(260, rect.height);
+    const rect = globeViewportEl.getBoundingClientRect();
+    cw = Math.max(360, rect.width);
+    ch = Math.max(150, rect.height);
     dpr = window.devicePixelRatio || 1;
     canvas.width = Math.round(cw * dpr);
     canvas.height = Math.round(ch * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (glGlobe) glGlobe.resize(cw, ch, dpr);
   }
-  new ResizeObserver(resizeCanvas).observe($("stageWrap"));
+  new ResizeObserver(resizeCanvas).observe(globeViewportEl);
   resizeCanvas();
+
+  // Northstar 风格：预计算深空星空（~1.3KB）与全球主要城市暖金夜景灯光
+  const starXY = new Float32Array(110 * 3);
+  for (let i = 0; i < 110; i++) {
+    const h1 = ((i * 2654435761) >>> 0) / 4294967295;
+    const h2 = (((i + 37) * 2246822519) >>> 0) / 4294967295;
+    const h3 = (((i + 91) * 3266489917) >>> 0) / 4294967295;
+    starXY[i * 3] = h1;
+    starXY[i * 3 + 1] = h2;
+    starXY[i * 3 + 2] = 0.45 + h3 * 1.15;
+  }
+  const CITY_LIGHTS = [
+    [139.69, 35.69, "Tokyo", true], [126.98, 37.57, "Seoul", true], [121.47, 31.23, "Shanghai", false],
+    [114.17, 22.32, "Hong Kong", true], [121.56, 25.03, "Taipei", false], [103.82, 1.35, "Singapore", true],
+    [151.21, -33.87, "Sydney", true], [72.88, 19.08, "Mumbai", false], [55.27, 25.20, "Dubai", true],
+    [31.24, 30.04, "Cairo", false], [28.98, 41.01, "Istanbul", false], [37.62, 55.76, "Moscow", false],
+    [8.68, 50.11, "Frankfurt", true], [2.35, 48.86, "Paris", true], [-0.13, 51.51, "London", true],
+    [4.90, 52.37, "Amsterdam", false], [10.75, 59.91, "Oslo", false], [-21.94, 64.15, "Reykjavik", false],
+    [-74.01, 40.71, "New York", true], [-79.38, 43.65, "Toronto", true], [-87.63, 41.88, "Chicago", false],
+    [-118.24, 34.05, "Los Angeles", true], [-122.42, 37.77, "San Jose", false], [-123.12, 49.28, "Vancouver", false],
+    [-99.13, 19.43, "Mexico City", false], [-46.63, -23.55, "Sao Paulo", false], [-58.38, -34.60, "Buenos Aires", false],
+    [18.42, -33.92, "Cape Town", false], [116.40, 39.90, "Beijing", false], [135.50, 34.69, "Osaka", false],
+    [100.50, 13.76, "Bangkok", false], [106.85, -6.21, "Jakarta", false],
+  ];
+  const cityLightXYZ = new Float32Array(CITY_LIGHTS.length * 3);
+  CITY_LIGHTS.forEach((c, idx) => {
+    const v = lonLatToXYZ(c[0], c[1]);
+    cityLightXYZ[idx * 3] = v.x;
+    cityLightXYZ[idx * 3 + 1] = v.y;
+    cityLightXYZ[idx * 3 + 2] = v.z;
+  });
+
+  // 初始化右侧 16 格分段进度条
+  const segBarEl = $("segBar");
+  if (segBarEl && !segBarEl.children.length) {
+    segBarEl.innerHTML = Array.from({ length: 16 }, () => '<span class="seg-cell"></span>').join("");
+  }
+
+  // 4 种指挥中心镜头视角：Global Orbit / Probe Chase / Polar / Priority Hub
+  let activeCamPreset = "orbit";
+  let missionStartAt = 0;
+  let lastHudSyncAt = 0;
+
+  function getBestPureNode() {
+    let best = null;
+    for (const r of allRows) {
+      if (!r.passed) continue;
+      const d = Number(r.delay) || 99999;
+      if (!best || d < (Number(best.delay) || 99999)) best = r;
+    }
+    return best;
+  }
+
+  function setCameraPreset(mode) {
+    activeCamPreset = mode;
+    document.querySelectorAll("#camPresets .cam-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.cam === mode);
+    });
+    if (mapMode !== "3d") {
+      mapMode = "3d";
+      localStorage.setItem(MAP_MODE_KEY, "3d");
+      syncMapModeBtn();
+    }
+    globe.velYaw = 0;
+    globe.velPitch = 0;
+    if (mode === "orbit") {
+      globe.zoom = 1.0;
+      globe.targetYaw = -ORIGIN_GEO.lon * DEG2RAD;
+      globe.targetPitch = 22 * DEG2RAD;
+    } else if (mode === "polar") {
+      globe.zoom = 1.08;
+      globe.targetYaw = -20 * DEG2RAD;
+      globe.targetPitch = 1.08;
+    } else if (mode === "chase") {
+      globe.zoom = 1.38;
+      const active = activeSlotMap.size ? Array.from(activeSlotMap.values())[0].geo
+        : (delayProbeMap.size ? Array.from(delayProbeMap.values())[0].geo : null);
+      const best = getBestPureNode();
+      const g = active || (best ? resolveGeo(best.node, best.country) : ORIGIN_GEO);
+      globe.targetYaw = -g.lon * DEG2RAD;
+      globe.targetPitch = Math.max(-0.85, Math.min(0.85, g.lat * DEG2RAD * 0.8));
+    } else if (mode === "priority") {
+      globe.zoom = 1.32;
+      const target = selectedRow || getBestPureNode();
+      const g = target ? resolveGeo(target.node, target.country) : ORIGIN_GEO;
+      globe.targetYaw = -g.lon * DEG2RAD;
+      globe.targetPitch = Math.max(-0.85, Math.min(0.85, g.lat * DEG2RAD * 0.8));
+    }
+  }
+  document.querySelectorAll("#camPresets .cam-btn").forEach((b) => {
+    b.addEventListener("click", () => setCameraPreset(b.dataset.cam));
+  });
+  if ($("zoomInBtn")) $("zoomInBtn").addEventListener("click", () => { globe.zoom = Math.min(1.85, globe.zoom * 1.16); globe.lastInteract = performance.now(); });
+  if ($("zoomOutBtn")) $("zoomOutBtn").addEventListener("click", () => { globe.zoom = Math.max(0.78, globe.zoom * 0.86); globe.lastInteract = performance.now(); });
+  if ($("zoomResetBtn")) $("zoomResetBtn").addEventListener("click", () => setCameraPreset("orbit"));
+  if ($("focusPriorityBtn")) $("focusPriorityBtn").addEventListener("click", () => setCameraPreset("priority"));
+
+  // 左侧 2D 绿色雷达扫描窗（Northstar Scan Telemetry）
+  const radarCanvas = $("radarScopeCanvas");
+  const rctx = radarCanvas ? radarCanvas.getContext("2d") : null;
+  function renderRadarScope(now) {
+    if (!rctx || !radarCanvas) return;
+    const w = radarCanvas.width, h = radarCanvas.height;
+    const cx = w * 0.5, cy = h * 0.5, rad = Math.min(w, h) * 0.44;
+    rctx.clearRect(0, 0, w, h);
+    rctx.fillStyle = "#04130f";
+    rctx.fillRect(0, 0, w, h);
+    // 精细雷达方格
+    rctx.strokeStyle = "rgba(16, 185, 129, 0.11)";
+    rctx.lineWidth = 0.7;
+    rctx.beginPath();
+    for (let x = 14; x < w; x += 18) { rctx.moveTo(x, 0); rctx.lineTo(x, h); }
+    for (let y = 12; y < h; y += 16) { rctx.moveTo(0, y); rctx.lineTo(w, y); }
+    rctx.stroke();
+    // 同心距离环 + 十字轴线
+    rctx.strokeStyle = "rgba(16, 185, 129, 0.28)";
+    rctx.lineWidth = 0.85;
+    [0.36, 0.70, 1.0].forEach((f) => {
+      rctx.beginPath(); rctx.arc(cx, cy, rad * f, 0, Math.PI * 2); rctx.stroke();
+    });
+    rctx.beginPath();
+    rctx.moveTo(cx - rad - 6, cy); rctx.lineTo(cx + rad + 6, cy);
+    rctx.moveTo(cx, cy - rad - 4); rctx.lineTo(cx, cy + rad + 4);
+    rctx.stroke();
+    // 旋转绿色余辉扫描扇形
+    const ang = (now * (isScanning ? 0.0026 : 0.0011)) % (Math.PI * 2);
+    for (let k = 0; k < 10; k++) {
+      const a1 = ang - k * 0.075;
+      const a2 = a1 - 0.08;
+      rctx.fillStyle = `rgba(16, 185, 129, ${((1 - k / 10) * 0.24).toFixed(3)})`;
+      rctx.beginPath();
+      rctx.moveTo(cx, cy);
+      rctx.arc(cx, cy, rad, a2, a1);
+      rctx.closePath();
+      rctx.fill();
+    }
+    rctx.strokeStyle = "#34D399";
+    rctx.lineWidth = 1.2;
+    rctx.beginPath(); rctx.moveTo(cx, cy); rctx.lineTo(cx + Math.cos(ang) * rad, cy + Math.sin(ang) * rad); rctx.stroke();
+    // 已点亮地区映射为雷达绿色回波光点
+    for (const r of regionStats.values()) {
+      if (r.pass <= 0) continue;
+      const br = Math.atan2(r.lat - ORIGIN_GEO.lat, r.lon - ORIGIN_GEO.lon);
+      const dist = Math.min(0.92, Math.max(0.22, (Number(r.bestDelay) || 120) / 360));
+      const bx = cx + Math.cos(br) * rad * dist;
+      const by = cy - Math.sin(br) * rad * dist;
+      rctx.fillStyle = "#34D399";
+      rctx.beginPath(); rctx.arc(bx, by, 2.0, 0, Math.PI * 2); rctx.fill();
+    }
+    // 中心红色目标脉冲点
+    const p = (now % 1400) / 1400;
+    rctx.strokeStyle = `rgba(244, 63, 94, ${(1 - p) * 0.75})`;
+    rctx.beginPath(); rctx.arc(cx, cy, 2.5 + p * 8, 0, Math.PI * 2); rctx.stroke();
+    rctx.fillStyle = "#F43F5E";
+    rctx.beginPath(); rctx.arc(cx, cy, 2.3, 0, Math.PI * 2); rctx.fill();
+    // 方位字标与比例尺
+    rctx.fillStyle = "rgba(52, 211, 153, 0.75)";
+    rctx.font = "600 8px 'JetBrains Mono', monospace";
+    rctx.textAlign = "center";
+    rctx.fillText("N", cx, 9);
+    rctx.fillText("S", cx, h - 3);
+    rctx.textAlign = "left";
+    rctx.fillText("W", cx - rad - 13, cy + 3);
+    rctx.fillText("E", cx + rad + 6, cy + 3);
+    rctx.fillStyle = "rgba(148, 163, 184, 0.65)";
+    rctx.fillText("500 ms", 6, h - 5);
+  }
+
+  function updateTelemetryHUD(now) {
+    if (now - lastHudSyncAt < 200) return;
+    lastHudSyncAt = now;
+    const liveBadge = $("liveBadge");
+    const liveText = $("liveBadgeText");
+    if (liveBadge && liveText) {
+      liveBadge.classList.toggle("idle", !isScanning);
+      liveText.textContent = isScanning ? "LIVE" : "STANDBY";
+    }
+    if (isScanning && !missionStartAt) missionStartAt = now;
+    if (!isScanning && currentStagePhase === "idle") missionStartAt = 0;
+    const clockEl = $("missionElapsed");
+    if (clockEl) {
+      const sec = missionStartAt ? Math.max(0, Math.floor((now - missionStartAt) / 1000)) : 0;
+      const hh = String(Math.floor(sec / 3600)).padStart(2, "0");
+      const mm = String(Math.floor((sec % 3600) / 60)).padStart(2, "0");
+      const ss = String(sec % 60).padStart(2, "0");
+      clockEl.textContent = `${hh}:${mm}:${ss}`;
+    }
+    const coordEl = $("globeCoords");
+    if (coordEl) {
+      let lon = -globe.yaw / DEG2RAD;
+      while (lon > 180) lon -= 360;
+      while (lon < -180) lon += 360;
+      const lat = globe.pitch / DEG2RAD;
+      coordEl.textContent = `⌖ ${Math.abs(lat).toFixed(2)}°${lat >= 0 ? "N" : "S"} ${Math.abs(lon).toFixed(2)}°${lon >= 0 ? "E" : "W"}`;
+    }
+    const nextNameEl = $("nextTargetName");
+    const nextDelayEl = $("nextTargetDelay");
+    if (nextNameEl && nextDelayEl) {
+      if (activeSlotMap.size > 0) {
+        const it = Array.from(activeSlotMap.values())[0];
+        nextNameEl.textContent = `${it.geo.zh} · ${it.node}`;
+        nextDelayEl.textContent = it.delay ? `${it.delay} ms` : "探测中";
+      } else if (delayProbeMap.size > 0) {
+        const it = Array.from(delayProbeMap.values())[0];
+        nextNameEl.textContent = `测速 · ${it.geo.zh}`;
+        nextDelayEl.textContent = "PING";
+      } else {
+        nextNameEl.textContent = allRows.length ? "扫描完成 · Ready" : "待命中 · Standby";
+        nextDelayEl.textContent = "--";
+      }
+    }
+    const prioEl = $("priorityNodeName");
+    if (prioEl) {
+      const best = getBestPureNode();
+      if (best) {
+        const g = resolveGeo(best.node, best.country);
+        prioEl.textContent = `${g.code} · ${best.node} · ${best.delay ? best.delay + "ms" : "PURE"}`;
+      } else {
+        prioEl.textContent = "等待最优纯净节点...";
+      }
+    }
+  }
 
   function getMapBox() {
     const padTop = 44, padBot = 30;
@@ -3818,30 +4498,83 @@ window.__STUDIO_TOKEN__ = "__STUDIO_TOKEN_PLACEHOLDER__";
     });
   }
 
-  function spawnSparks(x, y, color, count = 8) {
+  function spawnSparks(lon, lat, color, count = 8) {
     const now = performance.now();
+    const pt = mapMode === "3d" ? project3D(lon, lat, 0) : project(lon, lat, getMapBox());
+    if (mapMode === "3d" && !pt.visible) return;
     for (let i = 0; i < count; i++) {
       const ang = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.45;
       const spd = 0.85 + Math.random() * 1.6;
-      sparks.push({ x, y, vx: Math.cos(ang) * spd, vy: Math.sin(ang) * spd, color, born: now, life: 520 + Math.random() * 240 });
+      sparks.push({ x: pt.x, y: pt.y, vx: Math.cos(ang) * spd, vy: Math.sin(ang) * spd, color, born: now, life: 520 + Math.random() * 240 });
     }
   }
 
-  // 地图交互：悬停提示 + 点击按国家筛选
+  // 地图交互：3D 拖拽旋转 / 滚轮缩放 / 双击复位 + 悬停提示 + 点击按国家筛选
+  canvas.addEventListener("mousedown", (e) => {
+    if (mapMode !== "3d" || e.button !== 0) return;
+    globe.dragging = true;
+    globe.dragMoved = false;
+    globe.lastX = e.clientX;
+    globe.lastY = e.clientY;
+    globe.velYaw = 0;
+    globe.velPitch = 0;
+    globe.targetYaw = null;
+    globe.targetPitch = null;
+    globe.lastInteract = performance.now();
+    canvas.style.cursor = "grabbing";
+  });
+  window.addEventListener("mouseup", () => {
+    if (!globe.dragging) return;
+    globe.dragging = false;
+    globe.lastInteract = performance.now();
+    canvas.style.cursor = hoveredRegion ? "pointer" : (mapMode === "3d" ? "grab" : "default");
+  });
+  canvas.addEventListener("wheel", (e) => {
+    if (mapMode !== "3d") return;
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.08 : 0.92;
+    globe.zoom = Math.max(0.78, Math.min(1.85, globe.zoom * factor));
+    globe.lastInteract = performance.now();
+  }, { passive: false });
+  canvas.addEventListener("dblclick", () => {
+    if (mapMode !== "3d") return;
+    globe.targetYaw = -ORIGIN_GEO.lon * DEG2RAD;
+    globe.targetPitch = Math.max(-0.85, Math.min(0.85, ORIGIN_GEO.lat * DEG2RAD * 0.72));
+    globe.zoom = 1.0;
+    globe.velYaw = 0;
+    globe.velPitch = 0;
+  });
+
   canvas.addEventListener("mousemove", (e) => {
+    if (mapMode === "3d" && globe.dragging) {
+      const dx = e.clientX - globe.lastX;
+      const dy = e.clientY - globe.lastY;
+      if (Math.abs(dx) + Math.abs(dy) > 2) globe.dragMoved = true;
+      globe.lastX = e.clientX;
+      globe.lastY = e.clientY;
+      const sens = 0.0068 / Math.max(0.75, globe.zoom);
+      globe.yaw += dx * sens;
+      globe.pitch += dy * sens;
+      globe.velYaw = dx * sens * 0.45;
+      globe.velPitch = dy * sens * 0.45;
+      globe.lastInteract = performance.now();
+      mapTooltip.classList.remove("show");
+      return;
+    }
     const rect = canvas.getBoundingClientRect();
     const mx = e.clientX - rect.left;
     const my = e.clientY - rect.top;
-    const box = getMapBox();
-    let hit = null, bestD = 16;
+    const box = mapMode === "2d" ? getMapBox() : null;
+    let hit = null, bestD = 18;
     for (const r of regionStats.values()) {
       if (r.pass <= 0) continue;
-      const pt = project(r.lon, r.lat, box);
+      const pt = mapMode === "3d" ? project3D(r.lon, r.lat, 0) : project(r.lon, r.lat, box);
+      if (mapMode === "3d" && !pt.visible) continue;
       const d = Math.hypot(pt.x - mx, pt.y - my);
       if (d < bestD) { bestD = d; hit = { r, pt }; }
     }
     hoveredRegion = hit ? hit.r.code : null;
-    canvas.style.cursor = hit ? "pointer" : "default";
+    canvas.style.cursor = hit ? "pointer" : (mapMode === "3d" ? "grab" : "default");
     if (hit) {
       $("ttTitle").textContent = `${hit.r.zh} (${hit.r.code}) · ${hit.r.pass} 个纯净节点`;
       $("ttSub").textContent = `最低延迟 ${hit.r.bestDelay}ms · 点击筛选下方列表`;
@@ -3859,10 +4592,511 @@ window.__STUDIO_TOKEN__ = "__STUDIO_TOKEN_PLACEHOLDER__";
     mapTooltip.classList.remove("show");
   });
   canvas.addEventListener("click", () => {
+    if (mapMode === "3d" && globe.dragMoved) { globe.dragMoved = false; return; }
     if (hoveredRegion) toggleRegionFilter(hoveredRegion);
   });
 
   let lastAmbientSpawn = 0;
+  let lastFocusedKey = "";
+
+  function renderGlobe3D(now, dark, C) {
+    // Probe Chase 模式下自动平滑追踪当前探测目标
+    if (activeCamPreset === "chase" && !globe.dragging) {
+      const active = activeSlotMap.size ? Array.from(activeSlotMap.values())[0].geo : null;
+      if (active) {
+        globe.targetYaw = -active.lon * DEG2RAD;
+        globe.targetPitch = Math.max(-0.85, Math.min(0.85, active.lat * DEG2RAD * 0.78));
+      }
+    }
+    updateGlobeCamera(now);
+    renderRadarScope(simNow);
+    updateTelemetryHUD(now);
+    const { cx, cy, R } = globe;
+    const originVec = lonLatToXYZ(ORIGIN_GEO.lon, ORIGIN_GEO.lat);
+    const originPt = projectXYZ(originVec.x, originVec.y, originVec.z, 0);
+
+    // 优先使用原生 WebGL 3D 夜景地球（2048x1024 实心大陆/万家灯火/菲涅尔大气/3D 极光帷幕）
+    const glOk = glGlobe ? glGlobe.render(globe, cw, ch, simNow, dark) : false;
+
+    // 0. 深空星野（仅在球体外侧深空区域绘制，避免遮挡 WebGL 地球）
+    if (dark) {
+      ctx.save();
+      const rSq = (R + 2) * (R + 2);
+      for (let i = 0; i < starXY.length; i += 3) {
+        const sx = starXY[i] * cw;
+        const sy = starXY[i + 1] * ch;
+        const dx = sx - cx, dy = sy - cy;
+        if (dx * dx + dy * dy < rSq) continue;
+        const sr = starXY[i + 2];
+        const tw = 0.35 + 0.5 * Math.sin(now * 0.0014 + i);
+        ctx.fillStyle = i % 9 === 0 ? `rgba(147,197,253,${tw.toFixed(2)})` : `rgba(255,255,255,${(tw * 0.82).toFixed(2)})`;
+        ctx.fillRect(sx, sy, sr, sr);
+      }
+      ctx.restore();
+    }
+
+    // 1. 外层青蓝菲涅尔大气光环（仅在球体外缘向外漫射，绝不覆盖 WebGL 地球表面）
+    ctx.save();
+    const halo = ctx.createRadialGradient(cx, cy, R * 0.98, cx, cy, R * 1.24);
+    if (dark) {
+      halo.addColorStop(0, "rgba(56, 189, 248, 0.36)");
+      halo.addColorStop(0.32, "rgba(37, 99, 235, 0.14)");
+      halo.addColorStop(1, "rgba(14, 165, 233, 0)");
+    } else {
+      halo.addColorStop(0, "rgba(37, 99, 235, 0.18)");
+      halo.addColorStop(0.5, "rgba(59, 130, 246, 0.05)");
+      halo.addColorStop(1, "rgba(59, 130, 246, 0)");
+    }
+    ctx.fillStyle = halo;
+    ctx.beginPath();
+    ctx.arc(cx, cy, R * 1.24, 0, Math.PI * 2, false);
+    ctx.arc(cx, cy, R * 0.992, 0, Math.PI * 2, true);
+    ctx.fill("evenodd");
+    ctx.restore();
+
+    // 2. 若 WebGL 不可用则无缝回退至 Canvas 2D 夜景球体 + 点阵大陆
+    if (!glOk) {
+      ctx.save();
+      const sphereGrad = ctx.createRadialGradient(cx - R * 0.30, cy - R * 0.30, R * 0.06, cx, cy, R);
+      if (dark) {
+        sphereGrad.addColorStop(0, "#132f5e");
+        sphereGrad.addColorStop(0.52, "#091938");
+        sphereGrad.addColorStop(1, "#040c1f");
+      } else {
+        sphereGrad.addColorStop(0, "#eff6ff");
+        sphereGrad.addColorStop(1, "#bfdbfe");
+      }
+      ctx.fillStyle = sphereGrad;
+      ctx.beginPath(); ctx.arc(cx, cy, R, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = dark ? "rgba(56, 189, 248, 0.45)" : "rgba(37, 99, 235, 0.3)";
+      ctx.lineWidth = 1.3;
+      ctx.stroke();
+      ctx.restore();
+
+      const { sinY, cosY, sinP, cosP } = globe;
+      const baseDotR = Math.max(1.25, Math.min(2.3, R / 88));
+      ctx.fillStyle = dark ? "rgba(125, 172, 232, 0.48)" : "rgba(30, 64, 175, 0.45)";
+      ctx.beginPath();
+      for (let i = 0; i < landXYZ.length; i += 3) {
+        const x = landXYZ[i], y = landXYZ[i + 1], z = landXYZ[i + 2];
+        const x1 = x * cosY + z * sinY;
+        const z1 = -x * sinY + z * cosY;
+        const y2 = y * cosP - z1 * sinP;
+        const z2 = y * sinP + z1 * cosP;
+        if (z2 < 0) continue;
+        const sx = cx + x1 * R, sy = cy - y2 * R;
+        ctx.moveTo(sx + baseDotR, sy);
+        ctx.arc(sx, sy, baseDotR, 0, Math.PI * 2);
+      }
+      ctx.fill();
+    }
+
+    // 3. 扫描期 3D 经线雷达光束扫掠
+    if (isScanning) {
+      ctx.save();
+      const sweepLon = ((simNow * 0.085) % 360) - 180;
+      const sweepCol = currentStagePhase === "delay" ? C.delayBright : "#34D399";
+      ctx.strokeStyle = sweepCol;
+      ctx.lineWidth = 1.6;
+      ctx.globalAlpha = 0.52;
+      let down = false;
+      ctx.beginPath();
+      for (let lat = -75; lat <= 75; lat += 6) {
+        const pt = project3D(sweepLon, lat, 0.008);
+        if (pt.z >= 0) {
+          if (!down) { ctx.moveTo(pt.x, pt.y); down = true; }
+          else ctx.lineTo(pt.x, pt.y);
+        } else down = false;
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 4. 全球核心枢纽城市标点与高清晰无衬线标签（Northstar 1:1 质感）
+    ctx.save();
+    for (let i = 0; i < CITY_LIGHTS.length; i++) {
+      const [, , label, showLabel] = CITY_LIGHTS[i];
+      if (!showLabel) continue;
+      const x = cityLightXYZ[i * 3], y = cityLightXYZ[i * 3 + 1], z = cityLightXYZ[i * 3 + 2];
+      const pt = projectXYZ(x, y, z, 0.004);
+      if (pt.z < 0.24) continue;
+      ctx.fillStyle = dark ? "#34D399" : "#059669";
+      ctx.shadowColor = "#10B981";
+      ctx.shadowBlur = 6;
+      ctx.beginPath(); ctx.arc(pt.x, pt.y, 2.2, 0, Math.PI * 2); ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.font = "600 9.5px 'Inter', 'Microsoft YaHei UI', sans-serif";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      if (dark) {
+        ctx.fillStyle = "rgba(2, 6, 13, 0.85)";
+        ctx.fillText(label, pt.x + 6.5, pt.y + 0.8);
+        ctx.fillStyle = "rgba(248, 250, 252, 0.92)";
+      } else {
+        ctx.fillStyle = "rgba(15, 23, 42, 0.82)";
+      }
+      ctx.fillText(label, pt.x + 5.5, pt.y);
+    }
+    ctx.restore();
+
+    // 5. 预计算已点亮纯净区域（正面柔光）
+    const litRegions = [];
+    for (const r of regionStats.values()) {
+      if (r.pass > 0) {
+        const v = lonLatToXYZ(r.lon, r.lat);
+        const pt = projectXYZ(v.x, v.y, v.z, 0);
+        litRegions.push({ r, v, pt });
+      }
+    }
+    litRegions.forEach(({ pt }) => {
+      if (!pt.visible) return;
+      const g = ctx.createRadialGradient(pt.x, pt.y, 1, pt.x, pt.y, 24);
+      g.addColorStop(0, dark ? "rgba(16,185,129,0.34)" : "rgba(5,150,105,0.22)");
+      g.addColorStop(1, "rgba(16,185,129,0)");
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.arc(pt.x, pt.y, 24, 0, Math.PI * 2); ctx.fill();
+    });
+
+    // 6. 已验证通过的 3D 大圆常驻航线（Northstar 翠绿虚线风格）+ 暖金优先最优航线
+    const bestNode = getBestPureNode();
+    const bestGeo = bestNode ? resolveGeo(bestNode.node, bestNode.country) : null;
+    litRegions.forEach(({ r, v }) => {
+      const isHi = hoveredRegion === r.code || currentRegion === r.code;
+      const isPrio = bestGeo && bestGeo.code === r.code;
+      const dot = Math.max(-1, Math.min(1, originVec.x * v.x + originVec.y * v.y + originVec.z * v.z));
+      const lift = 0.09 + Math.acos(dot) * 0.10;
+      if (isPrio) {
+        // 优先最优航线：发光暖金色实线弧线 + 飞行器呼号 PROBE-01
+        drawArc3D(originVec, v, 1, lift + 0.03, "#FBBF24", 2.2, 0.92, "#F59E0B", 12, false);
+        const tFly = (simNow % 3400) / 3400;
+        const head = sampleGreatCircle3D(originVec, v, tFly, lift + 0.03);
+        if (head.z > -0.1) {
+          ctx.save();
+          // 金色星尘尾迹
+          for (let k = 1; k <= 7; k++) {
+            const tp = sampleGreatCircle3D(originVec, v, Math.max(0, tFly - k * 0.02), lift + 0.03);
+            ctx.fillStyle = `rgba(251, 191, 36, ${((1 - k / 8) * 0.78).toFixed(2)})`;
+            ctx.beginPath(); ctx.arc(tp.x, tp.y, Math.max(1.0, 2.5 - k * 0.25), 0, Math.PI * 2); ctx.fill();
+          }
+          // 领航红金核心 + 深红呼号胶囊 • PROBE-01
+          ctx.fillStyle = "#EF4444";
+          ctx.shadowColor = "#FBBF24";
+          ctx.shadowBlur = 12;
+          ctx.beginPath(); ctx.arc(head.x, head.y, 3.6, 0, Math.PI * 2); ctx.fill();
+          ctx.shadowBlur = 0;
+          const callsign = `• PROBE-${bestGeo.code}`;
+          ctx.font = "700 9px 'JetBrains Mono', monospace";
+          const cwPill = ctx.measureText(callsign).width + 10;
+          ctx.fillStyle = "rgba(127, 29, 29, 0.88)";
+          ctx.strokeStyle = "rgba(248, 113, 113, 0.75)";
+          ctx.lineWidth = 1;
+          ctx.beginPath(); drawRoundRect(head.x + 8, head.y - 9, cwPill, 16, 8); ctx.fill(); ctx.stroke();
+          ctx.fillStyle = "#FECACA";
+          ctx.textBaseline = "middle";
+          ctx.textAlign = "left";
+          ctx.fillText(callsign, head.x + 13, head.y - 0.5);
+          ctx.restore();
+        }
+        // 目标地金色同心圆光波 + 细金引线悬浮卡片（复刻 Northstar ★ Priority Stop）
+        const dstPt = projectXYZ(v.x, v.y, v.z, 0.005);
+        if (dstPt.visible && dstPt.z > 0.12) {
+          ctx.save();
+          const gp = (now % 1800) / 1800;
+          ctx.strokeStyle = `rgba(251, 191, 36, ${((1 - gp) * 0.8).toFixed(2)})`;
+          ctx.lineWidth = 1.4;
+          ctx.beginPath(); ctx.ellipse(dstPt.x, dstPt.y, 4 + gp * 16, (4 + gp * 16) * Math.max(0.45, dstPt.z), 0, 0, Math.PI * 2); ctx.stroke();
+          ctx.fillStyle = "#FBBF24";
+          ctx.shadowColor = "#F59E0B";
+          ctx.shadowBlur = 10;
+          ctx.beginPath(); ctx.arc(dstPt.x, dstPt.y, 3.6, 0, Math.PI * 2); ctx.fill();
+          ctx.shadowBlur = 0;
+          const pTag = `★ ${bestGeo.zh} · ${bestNode.delay ? bestNode.delay + "ms" : "PURE"}`;
+          ctx.font = "700 9.5px 'Inter', 'Microsoft YaHei UI', sans-serif";
+          const pw = ctx.measureText(pTag).width + 14;
+          const lx = Math.max(12, Math.min(cw - pw - 12, dstPt.x + 18));
+          const ly = Math.max(48, dstPt.y - 28);
+          ctx.strokeStyle = "rgba(251, 191, 36, 0.72)";
+          ctx.lineWidth = 1;
+          ctx.beginPath(); ctx.moveTo(dstPt.x, dstPt.y); ctx.lineTo(lx, ly + 10); ctx.stroke();
+          ctx.fillStyle = "rgba(12, 18, 34, 0.90)";
+          ctx.strokeStyle = "rgba(245, 158, 11, 0.78)";
+          ctx.beginPath(); drawRoundRect(lx, ly, pw, 20, 6); ctx.fill(); ctx.stroke();
+          ctx.fillStyle = "#FDE68A";
+          ctx.textBaseline = "middle";
+          ctx.textAlign = "left";
+          ctx.fillText(pTag, lx + 7, ly + 10);
+          ctx.restore();
+        }
+      } else {
+        drawArc3D(
+          originVec, v, 1, lift,
+          isHi ? C.passBright : C.pass,
+          isHi ? 2.1 : 1.15,
+          isHi ? 0.92 : (dark ? 0.44 : 0.48),
+          isHi ? C.passBright : null, isHi ? 10 : 0, true
+        );
+      }
+    });
+    if (litRegions.length > 0 && now - lastAmbientSpawn > (isScanning ? 900 : 1400)) {
+      lastAmbientSpawn = now;
+      const pick = litRegions[Math.floor(Math.random() * litRegions.length)].r;
+      spawnComet(pick, dark ? "#34D399" : "#059669", 0.78, 2.0);
+    }
+
+    // 7. 实时 3D 高空大圆航线（测速/检测/通过/淘汰）
+    activeArcs = activeArcs.filter((arc) => {
+      if (now < arc.born) return true;
+      if (arc.endAt && now > arc.endAt) return false;
+      const v = lonLatToXYZ(arc.geo.lon, arc.geo.lat);
+      const dot = Math.max(-1, Math.min(1, originVec.x * v.x + originVec.y * v.y + originVec.z * v.z));
+      const lift = 0.10 + Math.acos(dot) * 0.11;
+      const age = now - arc.born;
+      const growDur = arc.state === "delay" ? 340 : 280;
+      const frac = Math.min(1, age / growDur);
+      let fade = 1;
+      if (arc.endAt) {
+        const rem = (arc.endAt - now) / Math.max(1, arc.endAt - arc.born);
+        fade = Math.max(0, Math.min(1, rem * 1.45));
+      }
+      let col = C.active, lw = 1.85, glow = 8, dashed = false;
+      if (arc.state === "delay") { col = C.delay; lw = 1.35; glow = 6; dashed = true; }
+      else if (arc.state === "delay_ok") { col = C.delayBright; lw = 1.8; glow = 8; }
+      else if (arc.state === "delay_fail") { col = C.fail; lw = 1.15; glow = 0; fade *= 0.65; }
+      else if (arc.state === "testing") { col = C.active; lw = 2.0; glow = 10; }
+      else if (arc.state === "pass") { col = C.passBright; lw = 2.4; glow = 12; }
+      else if (arc.state === "fail") { col = C.fail; lw = 1.25; glow = 0; fade *= 0.72; }
+      drawArc3D(originVec, v, frac, lift, col, lw, fade, glow > 0 ? col : null, glow, dashed);
+      return true;
+    });
+
+    // 8. 3D 飞行雷达光弹（带渐隐尾迹）
+    comets = comets.filter((cm) => {
+      cm.t += cm.speed * orbitSpeedMul;
+      if (cm.t >= 1) return false;
+      const v = lonLatToXYZ(cm.geo.lon, cm.geo.lat);
+      const dot = Math.max(-1, Math.min(1, originVec.x * v.x + originVec.y * v.y + originVec.z * v.z));
+      const lift = 0.10 + Math.acos(dot) * 0.11;
+      const head = sampleGreatCircle3D(originVec, v, cm.t, lift);
+      if (head.z < -0.18) return true;
+      ctx.save();
+      for (let k = 1; k <= 6; k++) {
+        const t1 = Math.max(0, cm.t - (k - 1) * 0.025);
+        const t2 = Math.max(0, cm.t - k * 0.025);
+        const pA = sampleGreatCircle3D(originVec, v, t1, lift);
+        const pB = sampleGreatCircle3D(originVec, v, t2, lift);
+        ctx.strokeStyle = cm.color;
+        ctx.globalAlpha = (1 - k / 7) * 0.85;
+        ctx.lineWidth = Math.max(0.8, cm.width * (1 - k / 8));
+        ctx.beginPath(); ctx.moveTo(pA.x, pA.y); ctx.lineTo(pB.x, pB.y); ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = "#FFFFFF";
+      ctx.shadowColor = cm.color;
+      ctx.shadowBlur = 10;
+      ctx.beginPath(); ctx.arc(head.x, head.y, Math.max(1.8, cm.width * 0.82), 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+      return true;
+    });
+
+    // 9. 球面雷达波纹与命中火花
+    ripples = ripples.filter((rp) => {
+      if (now < rp.born) return true;
+      const p = (now - rp.born) / rp.dur;
+      if (p >= 1) return false;
+      const pt = project3D(rp.lon, rp.lat, 0.004);
+      if (!pt.visible) return true;
+      const rad = Math.max(1, 3 + rp.maxR * (1 - Math.pow(1 - p, 2)));
+      ctx.save();
+      ctx.strokeStyle = rp.color;
+      ctx.globalAlpha = Math.max(0, (1 - p) * 0.82 * Math.min(1, pt.z + 0.35));
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.ellipse(pt.x, pt.y, rad, rad * Math.max(0.38, pt.z), 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+      return true;
+    });
+
+    sparks = sparks.filter((sp) => {
+      const p = (now - sp.born) / sp.life;
+      if (p >= 1) return false;
+      sp.x += sp.vx; sp.y += sp.vy;
+      sp.vx *= 0.96; sp.vy *= 0.96;
+      ctx.save();
+      ctx.fillStyle = sp.color;
+      ctx.globalAlpha = Math.max(0, 1 - p);
+      ctx.beginPath(); ctx.arc(sp.x, sp.y, Math.max(0.8, 2.0 * (1 - p)), 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+      return true;
+    });
+
+    // 10. 正面探测中信标（测速琥珀 / 净化青蓝）
+    for (const item of delayProbeMap.values()) {
+      const pt = project3D(item.spreadGeo.lon, item.spreadGeo.lat, 0.005);
+      if (!pt.visible) continue;
+      const pulse = 0.5 + 0.5 * Math.sin(now * 0.012);
+      ctx.save();
+      ctx.strokeStyle = C.delayBright;
+      ctx.globalAlpha = 0.45 + pulse * 0.4;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.arc(pt.x, pt.y, 4.5 + pulse * 3.5, 0, Math.PI * 2); ctx.stroke();
+      ctx.fillStyle = C.delayBright;
+      ctx.beginPath(); ctx.arc(pt.x, pt.y, 2.4, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+    }
+    for (const item of activeSlotMap.values()) {
+      const pt = project3D(item.spreadGeo.lon, item.spreadGeo.lat, 0.006);
+      if (!pt.visible) continue;
+      const pulse = 0.5 + 0.5 * Math.sin(now * 0.014);
+      ctx.save();
+      ctx.strokeStyle = C.active;
+      ctx.globalAlpha = 0.55 + pulse * 0.4;
+      ctx.lineWidth = 1.4;
+      ctx.beginPath(); ctx.arc(pt.x, pt.y, 5.5 + pulse * 4, 0, Math.PI * 2); ctx.stroke();
+      ctx.fillStyle = "#FFFFFF";
+      ctx.shadowColor = C.active;
+      ctx.shadowBlur = 10;
+      ctx.beginPath(); ctx.arc(pt.x, pt.y, 2.8, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+    }
+
+    // 11. 已点亮纯净区域 3D 信标 + 防重叠计数徽章
+    const sortedLit = litRegions.filter((x) => x.pt.visible).sort((a, b) => a.pt.z - b.pt.z);
+    const placedLabels = [];
+    sortedLit.forEach(({ r, pt }) => {
+      const isHi = hoveredRegion === r.code || currentRegion === r.code;
+      const depthAlpha = Math.max(0.45, Math.min(1, pt.z * 1.15 + 0.25));
+      const dotSize = (isHi ? 4.8 : 3.4) * (0.85 + pt.z * 0.22);
+      ctx.save();
+      ctx.globalAlpha = depthAlpha;
+      ctx.fillStyle = isHi ? C.passBright : C.pass;
+      ctx.shadowColor = C.passBright;
+      ctx.shadowBlur = isHi ? 14 : 8;
+      ctx.beginPath(); ctx.arc(pt.x, pt.y, dotSize, 0, Math.PI * 2); ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = "#FFFFFF";
+      ctx.beginPath(); ctx.arc(pt.x, pt.y, isHi ? 1.8 : 1.25, 0, Math.PI * 2); ctx.fill();
+
+      if (pt.z > 0.18 && (isHi || r.pass >= 1)) {
+        const tag = `${r.code} ${r.pass}`;
+        ctx.font = "600 9.5px 'JetBrains Mono', 'Consolas', monospace";
+        const tw = ctx.measureText(tag).width + 10;
+        const th = 16;
+        const bx = Math.max(10, Math.min(cw - tw - 10, pt.x + 8));
+        const by = Math.max(44, Math.min(ch - 36, pt.y - 16));
+        const overlaps = placedLabels.some((o) => !(bx + tw + 4 < o.x || bx > o.x + o.w + 4 || by + th + 3 < o.y || by > o.y + o.h + 3));
+        if (!overlaps || isHi) {
+          placedLabels.push({ x: bx, y: by, w: tw, h: th });
+          ctx.fillStyle = C.labelBg;
+          ctx.strokeStyle = isHi ? C.passBright : C.labelBorder;
+          ctx.lineWidth = isHi ? 1.2 : 0.9;
+          ctx.beginPath(); drawRoundRect(bx, by, tw, th, 5); ctx.fill(); ctx.stroke();
+          ctx.fillStyle = C.passBright;
+          ctx.textBaseline = "middle";
+          ctx.fillText(tag, bx + 5, by + th * 0.5 + 0.5);
+        }
+      }
+      ctx.restore();
+    });
+
+    // 12. 双向联动聚光大圆航线（悬停/选中下方表格行自动转正地球并高亮）
+    const focusRow = hoveredRow || selectedRow;
+    if (focusRow) {
+      const fKey = `${focusRow.sub || ""}::${focusRow.node || ""}`;
+      const fGeo = resolveGeo(focusRow.node, focusRow.country);
+      if (fKey !== lastFocusedKey) {
+        lastFocusedKey = fKey;
+        focusGlobeOnGeo(fGeo.lon, fGeo.lat);
+      }
+      const fVec = lonLatToXYZ(fGeo.lon, fGeo.lat);
+      const fPt = projectXYZ(fVec.x, fVec.y, fVec.z, 0.008);
+      const dot = Math.max(-1, Math.min(1, originVec.x * fVec.x + originVec.y * fVec.y + originVec.z * fVec.z));
+      const lift = 0.14 + Math.acos(dot) * 0.12;
+      const fCol = focusRow.passed ? C.passBright : C.fail;
+      drawArc3D(originVec, fVec, 1, lift, fCol, 2.7, 0.96, fCol, 14);
+      const tFocus = (now % 1150) / 1150;
+      const head = sampleGreatCircle3D(originVec, fVec, tFocus, lift);
+      if (head.z > -0.15) {
+        ctx.save();
+        ctx.fillStyle = "#FFFFFF";
+        ctx.shadowColor = fCol;
+        ctx.shadowBlur = 12;
+        ctx.beginPath(); ctx.arc(head.x, head.y, 3.2, 0, Math.PI * 2); ctx.fill();
+        ctx.restore();
+      }
+      if (fPt.visible) {
+        ctx.save();
+        const ringR = 8 + Math.sin(now * 0.008) * 1.8;
+        ctx.strokeStyle = fCol;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath(); ctx.arc(fPt.x, fPt.y, ringR, 0, Math.PI * 2); ctx.stroke();
+        ctx.fillStyle = fCol;
+        ctx.beginPath(); ctx.arc(fPt.x, fPt.y, 4.2, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = "#FFFFFF";
+        ctx.beginPath(); ctx.arc(fPt.x, fPt.y, 1.6, 0, Math.PI * 2); ctx.fill();
+        const fText = `${fGeo.zh} · ${focusRow.delay ? focusRow.delay + "ms" : "-"}`;
+        ctx.font = "600 10px 'Inter', 'Microsoft YaHei UI', sans-serif";
+        const fw = ctx.measureText(fText).width + 14;
+        const fx = Math.max(10, Math.min(cw - fw - 10, fPt.x - fw * 0.5));
+        const fy = Math.max(46, fPt.y - 30);
+        ctx.fillStyle = C.labelBg;
+        ctx.strokeStyle = fCol;
+        ctx.lineWidth = 1.2;
+        ctx.beginPath(); drawRoundRect(fx, fy, fw, 19, 6); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = fCol;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(fText, fx + fw * 0.5, fy + 10);
+        ctx.restore();
+      }
+    } else {
+      lastFocusedKey = "";
+    }
+
+    // 13. 本机中枢信标（正面呼吸雷达环）
+    if (originPt.visible) {
+      ctx.save();
+      const pulse = (now % 2000) / 2000;
+      const originC = currentStagePhase === "delay" ? C.delayBright : C.origin;
+      ctx.strokeStyle = originC;
+      ctx.globalAlpha = (1 - pulse) * (isScanning ? 0.78 : 0.42);
+      ctx.lineWidth = 1.5;
+      const pr = Math.max(1, 5 + pulse * (isScanning ? 24 : 15));
+      ctx.beginPath(); ctx.ellipse(originPt.x, originPt.y, pr, pr * Math.max(0.45, originPt.z), 0, 0, Math.PI * 2); ctx.stroke();
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = originC;
+      ctx.shadowColor = originC;
+      ctx.shadowBlur = 12;
+      ctx.beginPath(); ctx.arc(originPt.x, originPt.y, 4.3, 0, Math.PI * 2); ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = "#FFFFFF";
+      ctx.beginPath(); ctx.arc(originPt.x, originPt.y, 1.6, 0, Math.PI * 2); ctx.fill();
+      ctx.font = "600 9.5px 'JetBrains Mono', 'Consolas', monospace";
+      ctx.fillStyle = originC;
+      ctx.textAlign = "center";
+      ctx.fillText("LOCAL", originPt.x, originPt.y + 15);
+      ctx.restore();
+    }
+
+    // 14. 3D 漂浮判定徽章（实时跟随地球自转）
+    floaters = floaters.filter((fl) => {
+      if (now < fl.born) return true;
+      const p = (now - fl.born) / 980;
+      if (p >= 1) return false;
+      const pt = project3D(fl.lon, fl.lat, 0.01);
+      if (!pt.visible) return true;
+      const ease = 1 - Math.pow(1 - p, 2);
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, 1 - p);
+      ctx.fillStyle = fl.color;
+      ctx.font = "700 10.5px 'Inter', 'Microsoft YaHei UI', sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(fl.text, pt.x, pt.y - 10 + fl.dy * ease);
+      ctx.restore();
+      return true;
+    });
+  }
+
   function renderFrame(now) {
     try {
       const dark = document.documentElement.getAttribute("data-theme") !== "light";
@@ -3896,7 +5130,17 @@ window.__STUDIO_TOKEN__ = "__STUDIO_TOKEN_PLACEHOLDER__";
             labelBorder: "rgba(5, 150, 105, 0.35)",
           };
 
+      const dt = lastFrameTs ? Math.min(80, Math.max(0, now - lastFrameTs)) : 16.67;
+      lastFrameTs = now;
+      simNow += dt * orbitSpeedMul;
       ctx.clearRect(0, 0, cw, ch);
+      if (mapMode === "3d") {
+        renderGlobe3D(now, dark, C);
+        return;
+      }
+      if (glGlobe) glGlobe.clear();
+      renderRadarScope(simNow);
+      updateTelemetryHUD(now);
       const box = getMapBox();
       const originPt = project(ORIGIN_GEO.lon, ORIGIN_GEO.lat, box);
 
@@ -4340,12 +5584,13 @@ window.__STUDIO_TOKEN__ = "__STUDIO_TOKEN_PLACEHOLDER__";
         const p = (now - fl.born) / 980;
         if (p >= 1) return false;
         const ease = 1 - Math.pow(1 - p, 2);
+        const fpt = project(fl.lon, fl.lat, box);
         ctx.save();
         ctx.globalAlpha = Math.max(0, 1 - p);
         ctx.fillStyle = fl.color;
         ctx.font = "700 10.5px 'Inter', 'Microsoft YaHei UI', sans-serif";
         ctx.textAlign = "center";
-        ctx.fillText(fl.text, fl.x, fl.y + fl.dy * ease);
+        ctx.fillText(fl.text, fpt.x, fpt.y - 10 + fl.dy * ease);
         ctx.restore();
         return true;
       });
@@ -4431,7 +5676,6 @@ window.__STUDIO_TOKEN__ = "__STUDIO_TOKEN_PLACEHOLDER__";
       } else if (type === "delay_results") {
         const items = data.items || [];
         const now = performance.now();
-        const box = getMapBox();
         const maxVisual = Math.min(items.length, 16);
         for (let i = 0; i < items.length; i++) {
           const it = items[i];
@@ -4440,13 +5684,12 @@ window.__STUDIO_TOKEN__ = "__STUDIO_TOKEN_PLACEHOLDER__";
           if (i < maxVisual) {
             const baseGeo = resolveGeo(it.node, "");
             const sGeo = spreadGeoForNode(baseGeo, it.node);
-            const pt = project(sGeo.lon, sGeo.lat, box);
             const stagger = i * 28;
             if (it.ok) {
               activeArcs.push({ key: "", slot: -1, geo: sGeo, state: "delay_ok", born: now + stagger, endAt: now + stagger + 720, node: it.node });
               if (i < 6) spawnComet(sGeo, "#FBBF24", 1.4, 2.5);
               ripples.push({ lon: sGeo.lon, lat: sGeo.lat, color: "#F59E0B", born: now + stagger, dur: 620, maxR: 20 });
-              if (i < 5) floaters.push({ x: pt.x, y: pt.y - 10, dy: -16, text: `${it.delay}ms`, color: "#FBBF24", born: now + stagger });
+              if (i < 5) floaters.push({ lon: sGeo.lon, lat: sGeo.lat, dy: -16, text: `${it.delay}ms`, color: "#FBBF24", born: now + stagger });
             } else {
               activeArcs.push({ key: "", slot: -1, geo: sGeo, state: "delay_fail", born: now + stagger, endAt: now + stagger + 520, node: it.node });
               if (i < 4) ripples.push({ lon: sGeo.lon, lat: sGeo.lat, color: "#F43F5E", born: now + stagger, dur: 480, maxR: 13 });
@@ -4497,8 +5740,6 @@ window.__STUDIO_TOKEN__ = "__STUDIO_TOKEN_PLACEHOLDER__";
         activeArcs = activeArcs.filter((a) => !(a.slot === data.slot && a.state === "testing"));
 
         const now = performance.now();
-        const box = getMapBox();
-        const pt = project(geo.lon, geo.lat, box);
 
         recordRegion(geo, r);
         renderRegionChips();
@@ -4508,13 +5749,13 @@ window.__STUDIO_TOKEN__ = "__STUDIO_TOKEN_PLACEHOLDER__";
           spawnComet(geo, "#34D399", 1.48, 3.0);
           ripples.push({ lon: geo.lon, lat: geo.lat, color: "#10B981", born: now, dur: 820, maxR: 28 });
           ripples.push({ lon: geo.lon, lat: geo.lat, color: "#34D399", born: now + 120, dur: 920, maxR: 42 });
-          spawnSparks(pt.x, pt.y, "#34D399", 8);
-          floaters.push({ x: pt.x, y: pt.y - 12, dy: -20, text: `✓ ${geo.code}`, color: "#34D399", born: now });
+          spawnSparks(geo.lon, geo.lat, "#34D399", 8);
+          floaters.push({ lon: geo.lon, lat: geo.lat, dy: -20, text: `✓ ${geo.code}`, color: "#34D399", born: now });
           pulseMetric("kpiPass", "glow-pass");
         } else {
           activeArcs.push({ key: "", slot: data.slot, geo: sGeo, state: "fail", born: now, endAt: now + 950, node: r.node });
           ripples.push({ lon: sGeo.lon, lat: sGeo.lat, color: "#F43F5E", born: now, dur: 600, maxR: 18 });
-          floaters.push({ x: pt.x, y: pt.y - 8, dy: -12, text: "×", color: "#FB7185", born: now });
+          floaters.push({ lon: sGeo.lon, lat: sGeo.lat, dy: -12, text: "×", color: "#FB7185", born: now });
           pulseMetric("kpiFail", "glow-fail");
         }
         if (data.retest) {
@@ -5002,6 +6243,7 @@ window.__STUDIO_TOKEN__ = "__STUDIO_TOKEN_PLACEHOLDER__";
       } catch {}
     });
   }
+  fetch("/api/heartbeat", { method: "POST" }).catch(() => {});
   setInterval(() => fetch("/api/heartbeat", { method: "POST" }).catch(() => {}), 3000);
   window.addEventListener("beforeunload", () => { try { navigator.sendBeacon("/api/bye?token=" + encodeURIComponent(window.__STUDIO_TOKEN__ || ""), ""); } catch {} });
 })();
@@ -5060,6 +6302,7 @@ class StudioHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/":
+            CONTROLLER.last_heartbeat = time.time()
             raw = render_studio_index((BUNDLE_DIR, APP_DIR), STUDIO_TOKEN, STUDIO_HTML)
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -5069,7 +6312,12 @@ class StudioHandler(BaseHTTPRequestHandler):
             self.wfile.write(raw)
             return
 
-        if parsed.path.startswith("/static/"):
+        if parsed.path == "/favicon.ico":
+            self.send_response(204)
+            self.end_headers()
+            return
+
+        if parsed.path.startswith("/static/"): 
             rel = parsed.path[len("/static/"):]
             raw, ctype = load_web_asset((BUNDLE_DIR, APP_DIR), rel)
             if raw is not None:
@@ -5212,10 +6460,11 @@ class StudioHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/bye":
+            bye_ts = time.time()
             self._send_json({"ok": True})
             def _delayed_check():
-                time.sleep(1.5)
-                if time.time() - CONTROLLER.last_heartbeat > 1.4:
+                time.sleep(6.0)
+                if CONTROLLER.last_heartbeat < bye_ts:
                     SHUTDOWN_EVENT.set()
             threading.Thread(target=_delayed_check, daemon=True).start()
             return
