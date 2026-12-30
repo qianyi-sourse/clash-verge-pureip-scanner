@@ -41,7 +41,7 @@ for _p in (APP_DIR, BUNDLE_DIR):
 import pure_ip_scanner as scanner
 
 APP_TITLE = "PureIP Studio"
-APP_VERSION = "5.7"
+APP_VERSION = "5.8"
 _SCHEME = "http"
 _HOST = "127.0.0.1"
 STUDIO_TOKEN = secrets.token_hex(24)
@@ -495,13 +495,55 @@ def _write_csv_report(csv_path: str, rows: list):
     """统一写出 UTF-8 BOM CSV 报告文件。"""
     with open(csv_path, "w", encoding="utf-8-sig", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow(["订阅", "节点", "延迟(ms)", "出口IP", "国家", "ISP/组织", "风险分", "结论", "原因"])
+        writer.writerow(["订阅", "节点", "延迟(ms)", "出口IP", "国家", "ISP/组织", "风险分", "解锁服务", "结论", "原因"])
         for r in rows:
+            utags = "/".join(r.get("unlock_tags") or [])
             writer.writerow([
                 r.get("sub", ""), r.get("node", ""), r.get("delay", 0),
                 r.get("ip", "-"), r.get("country", "-"), r.get("isp", "-"),
-                r.get("risk", "-"), "PASS" if r.get("passed") else "FAIL", r.get("reason", ""),
+                r.get("risk", "-"), utags, "PASS" if r.get("passed") else "FAIL", r.get("reason", ""),
             ])
+
+
+def compute_scan_diff(prev_results: list, curr_results: list) -> dict:
+    """对比本次扫描与上次扫描结果，识别新晋纯净、风控掉级与出口 IP 变更。"""
+    if not prev_results:
+        return {"has_prev": False, "newly_passed": [], "degraded": [], "ip_changed": []}
+    prev_map = {}
+    for r in prev_results:
+        k = (r.get("sub", ""), r.get("node", ""))
+        if k[0] and k[1]:
+            prev_map[k] = r
+    newly_passed = []
+    degraded = []
+    ip_changed = []
+    for r in curr_results:
+        k = (r.get("sub", ""), r.get("node", ""))
+        old = prev_map.get(k)
+        curr_ok = bool(r.get("passed"))
+        if old is None:
+            if curr_ok:
+                newly_passed.append({"sub": k[0], "node": k[1], "ip": r.get("ip", "-"), "country": r.get("country", "-"), "delay": r.get("delay", 0), "is_new": True})
+            continue
+        old_ok = bool(old.get("passed"))
+        if not old_ok and curr_ok:
+            newly_passed.append({"sub": k[0], "node": k[1], "ip": r.get("ip", "-"), "country": r.get("country", "-"), "delay": r.get("delay", 0), "is_new": False})
+        elif old_ok and not curr_ok:
+            degraded.append({"sub": k[0], "node": k[1], "prev_ip": old.get("ip", "-"), "ip": r.get("ip", "-"), "reason": r.get("reason", "")})
+        elif old_ok and curr_ok:
+            old_ip = (old.get("ip") or "").strip()
+            new_ip = (r.get("ip") or "").strip()
+            if old_ip and new_ip and old_ip != "-" and new_ip != "-" and old_ip != new_ip:
+                ip_changed.append({"sub": k[0], "node": k[1], "old_ip": old_ip, "new_ip": new_ip})
+    return {
+        "has_prev": True,
+        "newly_passed": newly_passed[:50],
+        "degraded": degraded[:50],
+        "ip_changed": ip_changed[:50],
+        "newly_passed_count": len(newly_passed),
+        "degraded_count": len(degraded),
+        "ip_changed_count": len(ip_changed),
+    }
 
 
 def _stop_mihomo_safely(proc, temp_dir: str):
@@ -531,6 +573,7 @@ class StudioController:
         self.selected_client_id = "auto"
         self.ip_cache = scanner.IPPurityCache(cache_path=os.path.join(APP_DIR, "ip_purity_cache.json"))
 
+        self.prev_results = []
         self.snapshot_path = os.path.join(APP_DIR, "last_scan_snapshot.json")
         self.history_path = os.path.join(APP_DIR, "scan_history.json")
         self.state = {
@@ -545,6 +588,7 @@ class StudioController:
             "output_yaml": os.path.join(APP_DIR, "PureIP_Aggregate.yaml"),
             "output_csv": os.path.join(APP_DIR, "purity_report.csv"),
             "import_result": None,
+            "diff": None,
             "results": [],
         }
         self._load_snapshot()
@@ -564,6 +608,7 @@ class StudioController:
                     "passed": self.state.get("passed", 0),
                     "failed": self.state.get("failed", 0),
                     "status_text": self.state.get("status_text", ""),
+                    "diff": self.state.get("diff"),
                     "results": results,
                 }
             with open(self.snapshot_path, "w", encoding="utf-8") as f:
@@ -655,6 +700,7 @@ class StudioController:
                 "done": len(results),
                 "passed": passed,
                 "failed": len(results) - passed,
+                "diff": data.get("diff"),
                 "results": results,
                 "status_text": f"已恢复上次快照（{saved_at} · {passed}/{len(results)} 纯净）· 点击右上角「开始筛选」刷新",
             })
@@ -744,6 +790,8 @@ class StudioController:
             self.clients = detect_proxy_clients(self.custom_dir)
             active_client = self.resolve_active_client()
             self.last_scan_params = dict(params)
+            if self.state.get("results"):
+                self.prev_results = list(self.state["results"])
             self.state.update({
                 "phase": "preparing",
                 "status_text": f"正在准备 {active_client['name']} 环境...",
@@ -783,7 +831,7 @@ class StudioController:
             active_client = self.resolve_active_client()
             base_params = dict(getattr(self, "last_scan_params", {}) or {})
             if override_params:
-                for k in ("mode", "max_risk", "max_delay", "workers", "auto_import"):
+                for k in ("mode", "max_risk", "max_delay", "workers", "auto_import", "dedup_ip", "probe_unlock", "use_cache"):
                     if k in override_params and override_params[k] is not None:
                         base_params[k] = override_params[k]
             self.state["phase"] = "preparing"
@@ -936,6 +984,12 @@ class StudioController:
                         return row
 
                     passed, reason = scanner.evaluate_purity(info, mode, max_risk)
+                    unlocks = None
+                    if passed and bool(params.get("probe_unlock", False)):
+                        try:
+                            unlocks = scanner.probe_unlocks_via_worker(port, exit_ip=info.get("ip", ""), timeout=5.0)
+                        except Exception:
+                            unlocks = None
                     risk_val = info.get("risk_score", 0.0)
                     row = {
                         "sub": node["sub_name"], "sub_key": node["sub_key"],
@@ -945,6 +999,8 @@ class StudioController:
                         "country": info.get("country", "-"),
                         "isp": info.get("isp") or info.get("org") or "-",
                         "risk": f"{risk_val:.4f}" if isinstance(risk_val, (int, float)) else str(risk_val),
+                        "unlocks": unlocks,
+                        "unlock_tags": scanner.format_unlock_tags(unlocks),
                         "passed": passed,
                         "reason": "纯净通过" if passed else reason,
                     }
@@ -974,12 +1030,16 @@ class StudioController:
             import_res = None
             dedup_ip = max(0, int(params.get("dedup_ip", 0) or 0))
             passed_by_sub_all, _ = scanner.deduplicate_passed_rows(all_results, max_per_ip=dedup_ip)
+            ai_nodes, media_nodes = scanner.collect_unlock_node_sets(all_results, allowed_by_sub=passed_by_sub_all)
 
             if total_passed > 0 and all_subs:
                 _, full_prov_keys = scanner.build_temp_mihomo_config(
                     all_subs, profiles_dir, temp_dir, api_port, secret, worker_ports[:1], delay_url
                 )
-                scanner.generate_aggregate_yaml(yaml_path, full_prov_keys, passed_by_sub_all, delay_url, profiles_dir=profiles_dir)
+                scanner.generate_aggregate_yaml(
+                    yaml_path, full_prov_keys, passed_by_sub_all, delay_url,
+                    profiles_dir=profiles_dir, ai_nodes=ai_nodes, media_nodes=media_nodes,
+                )
                 if auto_import:
                     import_res = import_or_update_for_client(yaml_path, client_info)
 
@@ -1050,6 +1110,7 @@ class StudioController:
             auto_import = bool(params.get("auto_import", True))
             dedup_ip = max(0, int(params.get("dedup_ip", 0) or 0))
             use_cache = bool(params.get("use_cache", True))
+            probe_unlock = bool(params.get("probe_unlock", False))
             data_dir = client_info.get("data_dir", "")
 
             if not data_dir or not os.path.isdir(data_dir):
@@ -1324,6 +1385,12 @@ class StudioController:
                         return row
 
                     passed, reason = scanner.evaluate_purity(info, mode, max_risk)
+                    unlocks = None
+                    if passed and probe_unlock:
+                        try:
+                            unlocks = scanner.probe_unlocks_via_worker(port, exit_ip=info.get("ip", ""), timeout=5.0)
+                        except Exception:
+                            unlocks = None
                     risk_val = info.get("risk_score", 0.0)
                     row = {
                         "sub": node["sub_name"], "sub_key": node["sub_key"],
@@ -1333,6 +1400,8 @@ class StudioController:
                         "country": info.get("country", "-"),
                         "isp": info.get("isp") or info.get("org") or "-",
                         "risk": f"{risk_val:.4f}" if isinstance(risk_val, (int, float)) else str(risk_val),
+                        "unlocks": unlocks,
+                        "unlock_tags": scanner.format_unlock_tags(unlocks),
                         "passed": passed,
                         "reason": "纯净通过" if passed else reason,
                         "cache_hit": bool(info.get("cache_hit", False)),
@@ -1361,6 +1430,8 @@ class StudioController:
             _write_csv_report(csv_path, results)
 
             passed_by_sub, dedup_dropped = scanner.deduplicate_passed_rows(results, max_per_ip=dedup_ip)
+            ai_nodes, media_nodes = scanner.collect_unlock_node_sets(results, allowed_by_sub=passed_by_sub)
+            scan_diff = compute_scan_diff(self.prev_results, results)
             total_passed = sum(len(v) for v in passed_by_sub.values())
             yaml_path = os.path.join(APP_DIR, "PureIP_Aggregate.yaml")
             import_res = None
@@ -1370,11 +1441,16 @@ class StudioController:
                 extra_notes.append(f"缓存命中 {run_cache_hits}")
             if dedup_dropped > 0:
                 extra_notes.append(f"IP去重 -{dedup_dropped}")
+            if probe_unlock:
+                extra_notes.append(f"AI解锁 {len(ai_nodes)} · 流媒体 {len(media_nodes)}")
             note_suffix = (" · " + " / ".join(extra_notes)) if extra_notes else ""
 
             if total_passed > 0:
                 self._emit_status(f"正在生成纯净聚合配置（{total_passed} 个纯净节点）...", "preparing")
-                scanner.generate_aggregate_yaml(yaml_path, prov_keys, passed_by_sub, delay_url, profiles_dir=profiles_dir)
+                scanner.generate_aggregate_yaml(
+                    yaml_path, prov_keys, passed_by_sub, delay_url,
+                    profiles_dir=profiles_dir, ai_nodes=ai_nodes, media_nodes=media_nodes,
+                )
                 if auto_import:
                     import_res = import_or_update_for_client(yaml_path, client_info)
                     final_msg = f"筛选完成 · {total_passed}/{total} 通过{note_suffix} · {import_res['message']}"
@@ -1387,11 +1463,12 @@ class StudioController:
                 self.state["import_result"] = import_res
                 self.state["output_yaml"] = yaml_path
                 self.state["output_csv"] = csv_path
+                self.state["diff"] = scan_diff
             self._emit_status(final_msg, "done")
             self._save_snapshot()
             self.broadcast("scan_done", {
                 "phase": "done", "passed": total_passed, "total": total,
-                "import_result": import_res, "output_yaml": yaml_path,
+                "import_result": import_res, "output_yaml": yaml_path, "diff": scan_diff,
             })
 
         except InterruptedError:
@@ -2138,6 +2215,13 @@ STUDIO_HTML = r"""<!DOCTYPE html>
   }
   .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 
+  .unlock-row { display: inline-flex; flex-wrap: wrap; gap: 4px; margin-left: 6px; vertical-align: middle; }
+  .unlock-badge { display: inline-flex; align-items: center; padding: 1px 5px; border-radius: 5px; font-size: 10px; font-weight: 600; letter-spacing: 0.02em; background: rgba(56, 189, 248, 0.14); color: var(--accent); border: 1px solid rgba(56, 189, 248, 0.28); }
+  .unlock-badge.media { background: rgba(16, 185, 129, 0.14); color: var(--pass-bright); border-color: rgba(16, 185, 129, 0.28); }
+  .diff-summary { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 10px; }
+  .diff-box { padding: 8px 10px; border-radius: 10px; background: var(--glass-soft); border: 1px solid var(--hairline); }
+  .diff-box .dk { font-size: 11px; color: var(--text-3); }
+  .diff-box .dv { font-size: 18px; font-weight: 650; margin-top: 2px; }
   ::-webkit-scrollbar { width: 5px; height: 5px; }
   ::-webkit-scrollbar-thumb { background: var(--hairline-strong); border-radius: 99px; }
   ::-webkit-scrollbar-track { background: transparent; }
@@ -2217,6 +2301,7 @@ STUDIO_HTML = r"""<!DOCTYPE html>
             </select>
           </div>
           <label class="cfg-check"><input type="checkbox" id="autoImportChk" checked /> 筛选完成后自动导入/原地更新配置</label>
+          <label class="cfg-check"><input type="checkbox" id="probeUnlockChk" /> 启用 AI / 流媒体真实解锁检测（仅测纯净节点）</label>
           <div class="cfg-row" style="margin-top:2px;">
             <label class="cfg-check" style="margin:0;"><input type="checkbox" id="useCacheChk" checked /> 启用出口 IP 6h 缓存（提速防限流）</label>
             <button class="sub-mini-act" id="clearCacheBtn" type="button">清空缓存</button>
@@ -2416,6 +2501,10 @@ STUDIO_HTML = r"""<!DOCTYPE html>
         </div>
         <div class="dw-risk-track"><div class="dw-risk-fill" id="dwRiskFill" style="width:0%;"></div></div>
       </div>
+      <div class="dw-kv full" id="dwUnlockBox" style="display:none;">
+        <div class="dw-k">AI / 流媒体实测解锁</div>
+        <div class="unlock-row" id="dwUnlocks" style="margin-left:0;margin-top:4px;"></div>
+      </div>
       <div class="dw-kv full">
         <div class="dw-k">判定说明</div>
         <div class="dw-v" id="dwReason">-</div>
@@ -2495,6 +2584,7 @@ window.__STUDIO_TOKEN__ = "__STUDIO_TOKEN_PLACEHOLDER__";
   let hoveredRow = null;
   let selectedRow = null;
   let allRows = [];
+  let lastDiff = null;
   let sortRebuildTimer = null;
   let uniqueIpOnly = false;
   let starredKeys = new Set();
@@ -2764,6 +2854,7 @@ window.__STUDIO_TOKEN__ = "__STUDIO_TOKEN_PLACEHOLDER__";
       max_delay: parseInt($("delayInput").value || "5000", 10),
       dedup_ip: parseInt(($("dedupIpInput") && $("dedupIpInput").value) || "0", 10),
       use_cache: $("useCacheChk") ? $("useCacheChk").checked : true,
+      probe_unlock: $("probeUnlockChk") ? $("probeUnlockChk").checked : false,
       auto_import: $("autoImportChk").checked,
       selected_subs: (availableSubs.length > 0 && selectedSubs.size < availableSubs.length) ? Array.from(selectedSubs) : [],
     };
@@ -2821,10 +2912,16 @@ window.__STUDIO_TOKEN__ = "__STUDIO_TOKEN_PLACEHOLDER__";
     if (currentFilter === "starred" && !starredKeys.has(starId(r))) return false;
     if (currentRegion && (r.country || "").toUpperCase() !== currentRegion) return false;
     if (searchQuery) {
-      const hay = `${r.node} ${r.sub} ${r.ip} ${r.country} ${r.isp} ${r.reason}`.toLowerCase();
+      const ut = Array.isArray(r.unlock_tags) ? r.unlock_tags.join(" ") : "";
+      const hay = `${r.node} ${r.sub} ${r.ip} ${r.country} ${r.isp} ${r.reason} ${ut}`.toLowerCase();
       if (!hay.includes(searchQuery)) return false;
     }
     return true;
+  }
+
+  function renderUnlockBadges(tags) {
+    if (!Array.isArray(tags) || !tags.length) return "";
+    return `<span class="unlock-row">${tags.map((t) => `<span class="unlock-badge ${t === "NF" || t === "NF自制" || t === "YT" ? "media" : ""}">${escapeHtml(t)}</span>`).join("")}</span>`;
   }
 
   function createRowEl(r, animate) {
@@ -2841,6 +2938,7 @@ window.__STUDIO_TOKEN__ = "__STUDIO_TOKEN_PLACEHOLDER__";
     const isChk = selectedKeys.has(sid);
     const ipCnt = (r.ip && r.ip !== "-") ? (ipCounts.get(r.ip) || 1) : 1;
     const isBest = bestNodeKeys.has(sid);
+    const unlockHtml = renderUnlockBadges(r.unlock_tags);
 
     tr.innerHTML = `
       <td class="chk-cell"><input type="checkbox" class="row-chk" data-chk="${escapeHtml(sid)}" ${isChk ? "checked" : ""} /></td>
@@ -2858,7 +2956,7 @@ window.__STUDIO_TOKEN__ = "__STUDIO_TOKEN_PLACEHOLDER__";
           <span class="risk-bar"><span class="risk-fill" style="width:${riskPct}%;background:${riskCol};display:block;"></span></span>
         </span>
       </td>
-      <td style="color:${r.passed ? "var(--pass-bright)" : "var(--text-2)"};" title="${escapeHtml(r.reason)}">${escapeHtml(r.reason)}</td>`;
+      <td style="color:${r.passed ? "var(--pass-bright)" : "var(--text-2)"};" title="${escapeHtml(r.reason)}">${escapeHtml(r.reason)}${unlockHtml}</td>`;
     return tr;
   }
 
@@ -2952,6 +3050,18 @@ window.__STUDIO_TOKEN__ = "__STUDIO_TOKEN_PLACEHOLDER__";
     const rs = $("dwReason");
     rs.textContent = r.reason || "-";
     rs.style.color = r.passed ? "var(--pass-bright)" : "var(--text-2)";
+    const uBox = $("dwUnlockBox");
+    const uEl = $("dwUnlocks");
+    if (uBox && uEl) {
+      const tags = Array.isArray(r.unlock_tags) ? r.unlock_tags : [];
+      if (tags.length) {
+        uBox.style.display = "block";
+        uEl.innerHTML = tags.map((t) => `<span class="unlock-badge ${t === "NF" || t === "NF自制" || t === "YT" ? "media" : ""}">${escapeHtml(t)}</span>`).join("");
+      } else {
+        uBox.style.display = "none";
+        uEl.innerHTML = "";
+      }
+    }
 
     const cc = (r.country && r.country !== "-") ? r.country.toUpperCase() : "";
     const fBtn = $("dwFilterRegionBtn");
@@ -4198,6 +4308,7 @@ window.__STUDIO_TOKEN__ = "__STUDIO_TOKEN_PLACEHOLDER__";
         updateTimeoutBtn();
       } else if (type === "scan_done") {
         currentStagePhase = data.phase || "done";
+        if (data.diff) lastDiff = data.diff;
         delayProbeMap.clear();
         activeSlotMap.clear();
         activeArcs = activeArcs.filter((a) => a.state !== "delay" && a.state !== "testing");
@@ -4215,6 +4326,7 @@ window.__STUDIO_TOKEN__ = "__STUDIO_TOKEN_PLACEHOLDER__";
     clients = st.clients || [];
     selectedClientId = st.selected_client_id || "auto";
     activeClient = st.active_client || null;
+    lastDiff = st.diff || null;
     renderClients();
     statusMsg.textContent = st.status_text || "就绪";
     updateKPIs({ total: st.total || 0, done: st.done || 0, passed: st.passed || 0, failed: st.failed || 0 });
@@ -4384,31 +4496,54 @@ window.__STUDIO_TOKEN__ = "__STUDIO_TOKEN_PLACEHOLDER__";
       </div>`;
     }).join("") : `<div style="color:var(--text-3);font-size:11.5px;">暂无地区归属数据</div>`;
 
-    // 4. 订阅源质量对比
+    // 4. 订阅源质量对比（含独立 IP 与 AI/流媒体解锁统计）
     const bySub = new Map();
     allRows.forEach((r) => {
       const nm = r.sub || "默认订阅";
-      if (!bySub.has(nm)) bySub.set(nm, { name: nm, pass: 0, total: 0, delaySum: 0, delayCnt: 0 });
+      if (!bySub.has(nm)) bySub.set(nm, { name: nm, pass: 0, total: 0, delaySum: 0, delayCnt: 0, ips: new Set(), ai: 0, media: 0 });
       const st = bySub.get(nm);
       st.total++;
-      if (r.passed) st.pass++;
+      if (r.passed) {
+        st.pass++;
+        if (r.ip && r.ip !== "-") st.ips.add(r.ip);
+        const u = r.unlocks || {};
+        if (u.chatgpt || u.claude || u.gemini) st.ai++;
+        if (u.netflix === "full" || u.youtube) st.media++;
+      }
       const d = Number(r.delay) || 0;
       if (d > 0) { st.delaySum += d; st.delayCnt++; }
     });
     const subRows = Array.from(bySub.values()).sort((a, b) => (b.pass / b.total) - (a.pass / a.total));
     const subTable = `<table class="sub-stat-table">
-      <thead><tr><th>订阅源</th><th>纯净 / 总数</th><th>纯净率</th><th>平均延迟</th></tr></thead>
+      <thead><tr><th>订阅源</th><th>纯净 / 总数</th><th>纯净率</th><th>独立 IP</th><th>平均延迟</th><th>AI / 流媒体</th></tr></thead>
       <tbody>${subRows.map((s) => {
         const rate = Math.round((s.pass / s.total) * 100);
         const avg = s.delayCnt ? `${Math.round(s.delaySum / s.delayCnt)}ms` : "-";
         return `<tr>
-          <td style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(s.name)}</td>
+          <td style="max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(s.name)}</td>
           <td class="mono">${s.pass} / ${s.total}</td>
           <td class="mono" style="color:${rate >= 40 ? "var(--pass-bright)" : rate > 0 ? "var(--warn)" : "var(--fail-bright)"};">${rate}%</td>
+          <td class="mono">${s.ips.size}</td>
           <td class="mono">${avg}</td>
+          <td class="mono" style="color:var(--accent);">${s.ai} / ${s.media}</td>
         </tr>`;
       }).join("")}</tbody>
     </table>`;
+
+    // v5.8: 与上次扫描变化对比 (Diff)
+    let diffHtml = `<div style="color:var(--text-3);font-size:11.5px;">连续完成 2 次扫描后将自动展示节点新增纯净、风控掉级与 IP 变更对比</div>`;
+    if (lastDiff && lastDiff.has_prev) {
+      const np = lastDiff.newly_passed_count ?? (lastDiff.newly_passed || []).length;
+      const dg = lastDiff.degraded_count ?? (lastDiff.degraded || []).length;
+      const ic = lastDiff.ip_changed_count ?? (lastDiff.ip_changed || []).length;
+      const degradedRows = (lastDiff.degraded || []).slice(0, 6);
+      const degTable = degradedRows.length ? `<table class="sub-stat-table"><thead><tr><th>风控掉级节点</th><th>原 IP → 现 IP</th><th>当前原因</th></tr></thead><tbody>${degradedRows.map((x) => `<tr><td style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(x.node)}</td><td class="mono">${escapeHtml(x.prev_ip)} → ${escapeHtml(x.ip)}</td><td style="color:var(--fail-bright);">${escapeHtml(x.reason)}</td></tr>`).join("")}</tbody></table>` : `<div style="color:var(--pass-bright);font-size:11.5px;">本次无原纯净节点掉级 ✓</div>`;
+      diffHtml = `<div class="diff-summary">
+        <div class="diff-box"><div class="dk">新晋纯净</div><div class="dv mono" style="color:var(--pass-bright);">+${np}</div></div>
+        <div class="diff-box"><div class="dk">风控掉级</div><div class="dv mono" style="color:${dg > 0 ? "var(--fail-bright)" : "var(--text-2)"};">-${dg}</div></div>
+        <div class="diff-box"><div class="dk">落地 IP 变更</div><div class="dv mono" style="color:var(--accent);">${ic}</div></div>
+      </div>${degTable}`;
+    }
 
     // v5.6: 推荐主力节点 Top 5（纯净 + 唯一IP优先 + 低风险 + 低延迟）
     const seenBestIp = new Set();
@@ -4453,7 +4588,8 @@ window.__STUDIO_TOKEN__ = "__STUDIO_TOKEN_PLACEHOLDER__";
       <div class="an-card"><div class="an-title"><span>风控评分分布</span><span class="mono">${allRows.filter((r) => r.passed).length} 纯净</span></div>${riskHtml}</div>
       <div class="an-card full"><div class="an-title"><span>推荐主力节点 Top 5（低风险 · 低延迟 · 唯一 IP）</span><span style="font-weight:400;color:var(--text-3);">点击直达详情与地图</span></div>${topPicksHtml}</div>
       <div class="an-card full"><div class="an-title"><span>地区纯净率排行 Top 8</span><span style="font-weight:400;color:var(--text-3);">点击条形直接筛选表格</span></div>${ccHtml}</div>
-      <div class="an-card full"><div class="an-title"><span>订阅源质量对比</span></div>${subTable}</div>
+      <div class="an-card full"><div class="an-title"><span>与上次扫描变化对比 (Diff)</span></div>${diffHtml}</div>
+      <div class="an-card full"><div class="an-title"><span>订阅源质量排行</span></div>${subTable}</div>
       <div class="an-card full"><div class="an-title"><span>历史扫描趋势（最近 6 次）</span></div>${histHtml}</div>`;
   }
 

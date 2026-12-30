@@ -20,13 +20,15 @@
 - 已安装 **Clash Verge Rev**（含 `verge-mihomo.exe`）
 - Python 3.8+
 
-### 2. 启动方式（推荐 GUI）
+### 2. 启动方式（推荐 PureIP Studio）
 仓库已包含默认 `endpoints.json`，克隆或下载后可直接运行：
 
-- **桌面 GUI（推荐）**：双击 `run_pure_ip_gui.bat` 无黑框启动，或运行：
+- **PureIP Studio 桌面应用（推荐）**：双击 `run_pure_ip_studio.bat` 无黑框启动（多客户端自动检测、世界地图实时遥测、IP 缓存、同 IP 去重与历史对比），或运行：
   ```bash
-  python -X utf8 pure_ip_gui.py
+  python -X utf8 pure_ip_studio.py
   ```
+  如需打包独立 `.exe`，双击 `build_exe.bat` 即可生成 `dist\PureIP_Studio.exe`。
+- **经典 Tkinter GUI**：双击 `run_pure_ip_gui.bat`，或运行 `python -X utf8 pure_ip_gui.py`。
 - **命令行交互模式**：双击 `run_pure_ip_scanner.bat`，或运行：
   ```bash
   python -X utf8 pure_ip_scanner.py --interactive --install
@@ -40,7 +42,11 @@
 | `--max-risk` | 允许的最大风险分 | `0.01` |
 | `--max-delay` | 测速超时（毫秒） | `5000` |
 | `--workers` | 并发检测线程数（1–16） | `8` |
-| `--install` | 完成后自动原地更新已导入配置或注册新配置 | 关闭（`.bat` 默认开启） |
+| `--dedup-ip` | 同出口 IP 去重上限（0 表示不去重，如 `1` 或 `2` 仅保留延迟最低的 N 条线路） | `0` |
+| `--probe-unlock` | 对通过纯净度筛选的节点追加 AI（ChatGPT / Claude / Gemini）与流媒体（Netflix / YouTube）真实解锁检测，并自动生成实测解锁策略组 | 关闭 |
+| `--no-cache` | 禁用出口 IP 本地 6 小时纯净度缓存，强制重新查询 | 关闭 |
+| `--cache-ttl` | 出口 IP 纯净度缓存有效期（秒） | `21600` |
+| `--install` | 完成后自动原地更新已导入配置（并尝试自动热重载）或注册新配置 | 关闭（`.bat` 默认开启） |
 | `--silent` | 静默执行（供 Windows 定时任务后台运行） | 关闭 |
 | `--install-schedule` | 创建/更新 Windows 定时任务（可配合 `--schedule-freq` / `--schedule-time` / `--schedule-interval`） | - |
 | `--schedule-status` | 查看当前 Windows 定时任务状态与近期执行记录 | - |

@@ -3,14 +3,22 @@ PureIP_Aggregate.yaml
 purity_report.csv
 last_run.log
 schedule_history.log
+last_scan_snapshot.json
+scan_history.json
+ip_purity_cache.json
+studio_settings.json
+endpoints.json
 providers/
 *.bak
 
-# Python 缓存
+# Python 缓存与打包产物
 __pycache__/
 *.py[cod]
 .venv/
 venv/
+build/
+dist/
+*.spec
 
 # 系统与编辑器
 .DS_Store

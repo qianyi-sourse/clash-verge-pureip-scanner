@@ -692,6 +692,160 @@ def deduplicate_passed_rows(rows: list, max_per_ip: int = 0) -> tuple:
     return passed_by_sub, dropped
 
 
+_AI_BLOCKED_LOCS = {"CN", "HK", "MO", "RU", "BY", "KP", "IR", "SY", "CU"}
+_UNLOCK_CACHE = {}
+_UNLOCK_CACHE_LOCK = threading.Lock()
+
+
+def _probe_http_status_and_body(url: str, proxy_port: int, timeout: float = 5.0, max_bytes: int = 8192):
+    proxy_addr = f"127.0.0.1:{proxy_port}"
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({"http": proxy_addr, "https": proxy_addr})
+    )
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Accept-Language": "en-US,en;q=0.9",
+        },
+    )
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            body = resp.read(max_bytes).decode("utf-8", errors="ignore")
+            return int(getattr(resp, "status", 200) or 200), body, str(resp.geturl() or url)
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read(max_bytes).decode("utf-8", errors="ignore")
+        except Exception:
+            body = ""
+        return int(e.code), body, str(getattr(e, "url", url) or url)
+    except Exception:
+        return 0, "", url
+
+
+def _parse_cf_trace_loc(body: str) -> str:
+    for line in body.splitlines():
+        if line.startswith("loc="):
+            return line.split("=", 1)[1].strip().upper()
+    return ""
+
+
+def probe_unlocks_via_worker(proxy_port: int, exit_ip: str = "", timeout: float = 5.0) -> dict:
+    """并发探测节点对 ChatGPT / Claude / Gemini / Netflix / YouTube 的真实可用性（按出口 IP 复用缓存）。"""
+    if exit_ip and exit_ip != "-":
+        with _UNLOCK_CACHE_LOCK:
+            cached = _UNLOCK_CACHE.get(exit_ip)
+            if cached and cached.get("expires_at", 0) > time.time():
+                return dict(cached["data"])
+
+    res = {"chatgpt": False, "claude": False, "gemini": False, "netflix": "no", "youtube": False}
+
+    def _check_chatgpt():
+        st, body, _ = _probe_http_status_and_body("https://chatgpt.com/cdn-cgi/trace", proxy_port, timeout=timeout, max_bytes=2048)
+        loc = _parse_cf_trace_loc(body)
+        if st == 200 and loc and loc not in _AI_BLOCKED_LOCS:
+            st2, body2, _ = _probe_http_status_and_body("https://api.openai.com/v1/models", proxy_port, timeout=timeout, max_bytes=2048)
+            if st2 in (200, 401, 429) and "unsupported_country" not in body2.lower():
+                res["chatgpt"] = True
+
+    def _check_claude():
+        st, body, _ = _probe_http_status_and_body("https://claude.ai/cdn-cgi/trace", proxy_port, timeout=timeout, max_bytes=2048)
+        loc = _parse_cf_trace_loc(body)
+        if st == 200 and loc and loc not in _AI_BLOCKED_LOCS:
+            st2, body2, final_url = _probe_http_status_and_body("https://claude.ai/login", proxy_port, timeout=timeout, max_bytes=4096)
+            low = body2.lower()
+            if st2 in (200, 302, 403) and "unavailable" not in final_url.lower() and "app unavailable" not in low and "not available in your country" not in low:
+                res["claude"] = True
+
+    def _check_gemini():
+        st, body, final_url = _probe_http_status_and_body("https://gemini.google.com/app", proxy_port, timeout=timeout, max_bytes=12288)
+        low_url = final_url.lower()
+        if st == 200 and "/faq" not in low_url and "unsupported" not in low_url and ("wiz_global_data" in body.lower() or "gemini" in body.lower()):
+            res["gemini"] = True
+
+    def _check_netflix():
+        # 81280792 为非自制剧检测片目：200=全解锁，404=仅自制剧，403=封锁
+        st, _, _ = _probe_http_status_and_body("https://www.netflix.com/title/81280792", proxy_port, timeout=timeout, max_bytes=2048)
+        if st == 200:
+            res["netflix"] = "full"
+        elif st == 404:
+            st_orig, _, _ = _probe_http_status_and_body("https://www.netflix.com/title/80018499", proxy_port, timeout=timeout, max_bytes=2048)
+            res["netflix"] = "orig" if st_orig == 200 else "no"
+
+    def _check_youtube():
+        st, body, _ = _probe_http_status_and_body("https://www.youtube.com/premium", proxy_port, timeout=timeout, max_bytes=16384)
+        if st == 200:
+            low = body.lower()
+            if "not available in your country" not in low and '"countrycode":"cn"' not in low:
+                res["youtube"] = True
+
+    workers = [
+        threading.Thread(target=_check_chatgpt, daemon=True),
+        threading.Thread(target=_check_claude, daemon=True),
+        threading.Thread(target=_check_gemini, daemon=True),
+        threading.Thread(target=_check_netflix, daemon=True),
+        threading.Thread(target=_check_youtube, daemon=True),
+    ]
+    for t in workers:
+        t.start()
+    for t in workers:
+        t.join(timeout=timeout + 2.0)
+
+    if exit_ip and exit_ip != "-":
+        with _UNLOCK_CACHE_LOCK:
+            _UNLOCK_CACHE[exit_ip] = {"expires_at": time.time() + 3600, "data": dict(res)}
+    return res
+
+
+def format_unlock_tags(unlocks: dict) -> list:
+    """将解锁探测结果转换为简洁徽章列表。"""
+    if not isinstance(unlocks, dict):
+        return []
+    tags = []
+    if unlocks.get("chatgpt"):
+        tags.append("GPT")
+    if unlocks.get("claude"):
+        tags.append("Claude")
+    if unlocks.get("gemini"):
+        tags.append("Gemini")
+    nf = unlocks.get("netflix")
+    if nf == "full":
+        tags.append("NF")
+    elif nf == "orig":
+        tags.append("NF自制")
+    if unlocks.get("youtube"):
+        tags.append("YT")
+    return tags
+
+
+def collect_unlock_node_sets(rows: list, allowed_by_sub: dict = None) -> tuple:
+    """从通过节点中提取实测解锁 AI 与流媒体的前缀节点名列表。"""
+    ai_nodes = []
+    media_nodes = []
+    allowed_pairs = None
+    if isinstance(allowed_by_sub, dict):
+        allowed_pairs = set()
+        for sname, nlist in allowed_by_sub.items():
+            for nn in nlist:
+                allowed_pairs.add((sname, nn))
+    for r in rows:
+        if not (r.get("passed") or r.get("verdict") == "PASS"):
+            continue
+        sname = r.get("subscription") or r.get("sub") or ""
+        nname = r.get("orig_name") or r.get("node_name") or r.get("node") or ""
+        if allowed_pairs is not None and (sname, nname) not in allowed_pairs:
+            continue
+        u = r.get("unlocks")
+        if not isinstance(u, dict):
+            continue
+        prefixed = f"[{sname}] {nname}"
+        if u.get("chatgpt") or u.get("claude") or u.get("gemini"):
+            ai_nodes.append(prefixed)
+        if u.get("netflix") == "full" or u.get("youtube"):
+            media_nodes.append(prefixed)
+    return ai_nodes, media_nodes
+
+
 def evaluate_purity(info: dict, mode: str, max_risk: float) -> tuple:
     """
     判定节点是否符合纯净 IP 标准，返回 (passed: bool, reason: str)。
@@ -727,8 +881,8 @@ def evaluate_purity(info: dict, mode: str, max_risk: float) -> tuple:
         return False, "机房IP"
 
 
-def generate_aggregate_yaml(output_path: str, prov_keys, passed_by_sub: dict, delay_url: str, profiles_dir: str = ""):
-    """生成基于 proxy-providers 的动态聚合配置，包含规则模式全外网分流、地区分组、自动测速与故障转移。"""
+def generate_aggregate_yaml(output_path: str, prov_keys, passed_by_sub: dict, delay_url: str, profiles_dir: str = "", ai_nodes=None, media_nodes=None):
+    """生成基于 proxy-providers 的动态聚合配置，包含规则模式全外网分流、实测解锁分组、地区分组、自动测速与故障转移。"""
     active_providers = []
     all_passed_prefixed = []
 
@@ -849,9 +1003,13 @@ def generate_aggregate_yaml(output_path: str, prov_keys, passed_by_sub: dict, de
     region_names = [g[0] for g in active_region_groups]
     non_hk_regions = [r for r in region_names if "香港" not in r]
 
+    passed_set = set(all_passed_prefixed)
+    valid_ai_nodes = [n for n in (ai_nodes or []) if n in passed_set]
+    valid_media_nodes = [n for n in (media_nodes or []) if n in passed_set]
+
     main_proxies = ["⚡ 自动测速", "🔄 故障转移"] + region_names + ["DIRECT"]
-    ai_proxies = non_hk_regions + ["🚀 节点选择", "⚡ 自动测速", "🔄 故障转移"]
-    media_proxies = ["🚀 节点选择", "⚡ 自动测速", "🔄 故障转移"] + region_names
+    ai_proxies = (["🤖 AI 实测解锁"] if valid_ai_nodes else []) + non_hk_regions + ["🚀 节点选择", "⚡ 自动测速", "🔄 故障转移"]
+    media_proxies = (["📺 流媒体实测解锁"] if valid_media_nodes else []) + ["🚀 节点选择", "⚡ 自动测速", "🔄 故障转移"] + region_names
     tg_proxies = ["🚀 节点选择", "⚡ 自动测速", "🔄 故障转移"] + region_names
     final_proxies = ["🚀 节点选择", "⚡ 自动测速", "🔄 故障转移", "DIRECT"]
 
@@ -887,6 +1045,32 @@ def generate_aggregate_yaml(output_path: str, prov_keys, passed_by_sub: dict, de
         f"    url: {json.dumps(delay_url)}",
         "    interval: 300",
     ])
+
+    if valid_ai_nodes:
+        ai_pat = "^(" + "|".join(escape_re2(n) for n in valid_ai_nodes) + ")$"
+        lines.extend([
+            "",
+            "  - name: 🤖 AI 实测解锁",
+            "    type: url-test",
+            f"    use: {use_yaml}",
+            f"    url: {json.dumps(delay_url)}",
+            "    interval: 300",
+            "    tolerance: 50",
+            f"    filter: {json.dumps(ai_pat, ensure_ascii=False)}",
+        ])
+
+    if valid_media_nodes:
+        media_pat = "^(" + "|".join(escape_re2(n) for n in valid_media_nodes) + ")$"
+        lines.extend([
+            "",
+            "  - name: 📺 流媒体实测解锁",
+            "    type: url-test",
+            f"    use: {use_yaml}",
+            f"    url: {json.dumps(delay_url)}",
+            "    interval: 300",
+            "    tolerance: 50",
+            f"    filter: {json.dumps(media_pat, ensure_ascii=False)}",
+        ])
 
     for r_name, r_pat, is_exclude in active_region_groups:
         lines.extend([
@@ -1447,6 +1631,7 @@ def main():
     parser.add_argument("--max-delay", type=int, default=5000, help="延迟测试超时毫秒数 (默认 5000)")
     parser.add_argument("--workers", type=int, default=8, help="并发检测线程数 (默认 8)")
     parser.add_argument("--dedup-ip", type=int, default=0, help="同出口 IP 去重上限（0 表示不去重，如 1 或 2 表示每个落地 IP 仅保留延迟最低的 N 条线路）")
+    parser.add_argument("--probe-unlock", action="store_true", help="对通过纯净度筛选的节点追加 AI(ChatGPT/Claude/Gemini) 与流媒体(Netflix/YouTube) 真实解锁检测")
     parser.add_argument("--no-cache", action="store_true", help="禁用出口 IP 纯净度本地缓存，强制重新查询检测源")
     parser.add_argument("--cache-ttl", type=int, default=DEFAULT_CACHE_TTL_SECONDS, help="出口 IP 纯净度缓存有效期秒数 (默认 21600)")
     parser.add_argument("--out-dir", default=script_dir, help="报告与聚合配置输出目录")
@@ -1674,6 +1859,13 @@ def main():
                     info = None
 
                 passed, reason = evaluate_purity(info, args.mode, args.max_risk)
+                unlocks = None
+                if passed and args.probe_unlock:
+                    try:
+                        unlocks = probe_unlocks_via_worker(port, exit_ip=(info.get("ip", "") if info else ""), timeout=5.0)
+                    except Exception:
+                        unlocks = None
+                unlock_tags = format_unlock_tags(unlocks)
                 row = {
                     "subscription": sub_name,
                     "node_name": orig_name,
@@ -1688,6 +1880,8 @@ def main():
                     "is_abuser": info["is_abuser"] if info else "",
                     "risk_score": f"{info['risk_score']:.4f}" if info else "",
                     "source": info["source"] if info else "",
+                    "unlocks": "/".join(unlock_tags),
+                    "_unlocks_obj": unlocks,
                     "verdict": "PASS" if passed else "FAIL",
                     "reason": reason,
                 }
@@ -1712,20 +1906,25 @@ def main():
         fieldnames = [
             "subscription", "node_name", "delay_ms", "exit_ip", "country", "isp",
             "ip_type", "is_datacenter", "is_vpn", "is_proxy", "is_abuser",
-            "risk_score", "source", "verdict", "reason",
+            "risk_score", "source", "unlocks", "verdict", "reason",
         ]
         with open(csv_path, "w", encoding="utf-8-sig", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
             writer.writeheader()
             writer.writerows(results)
 
         passed_by_sub, dedup_dropped = deduplicate_passed_rows(results, max_per_ip=max(0, args.dedup_ip))
+        for r in results:
+            if r.get("_unlocks_obj") is not None:
+                r["unlocks"] = r["_unlocks_obj"]
+        ai_nodes, media_nodes = collect_unlock_node_sets(results, allowed_by_sub=passed_by_sub)
         total_passed = sum(len(v) for v in passed_by_sub.values())
         yaml_path = os.path.join(args.out_dir, "PureIP_Aggregate.yaml")
 
         cache_note = f"（缓存命中 {ip_cache.hits} 次，实时查询 {ip_cache.misses} 次）" if ip_cache.enabled else ""
         dedup_note = f"，同出口 IP 去重剔除 {dedup_dropped} 条" if dedup_dropped > 0 else ""
-        print(f"\n[5/5] 筛选完成！共筛出 {total_passed} 个纯净 IP 节点（来自 {len(passed_by_sub)} 个订阅）{cache_note}{dedup_note}：")
+        unlock_note = f"，AI解锁 {len(ai_nodes)} / 流媒体解锁 {len(media_nodes)}" if args.probe_unlock else ""
+        print(f"\n[5/5] 筛选完成！共筛出 {total_passed} 个纯净 IP 节点（来自 {len(passed_by_sub)} 个订阅）{cache_note}{dedup_note}{unlock_note}：")
         for sname, nodes in passed_by_sub.items():
             print(f"  - {sname}: {len(nodes)} 个")
 
@@ -1733,7 +1932,10 @@ def main():
             print(f"\n[提示] 主检测源部分请求回退到了备用源，示例原因：{PRIMARY_API_ERRORS[0]}")
 
         if total_passed > 0:
-            generate_aggregate_yaml(yaml_path, prov_keys, passed_by_sub, delay_url, profiles_dir=profiles_dir)
+            generate_aggregate_yaml(
+                yaml_path, prov_keys, passed_by_sub, delay_url,
+                profiles_dir=profiles_dir, ai_nodes=ai_nodes, media_nodes=media_nodes,
+            )
             print(f"\n[完成] 动态聚合配置已生成：{yaml_path}")
             print(f"[完成] 实测明细报告已生成：{csv_path}")
             if args.install:
