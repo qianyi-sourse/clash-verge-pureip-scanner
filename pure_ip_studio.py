@@ -41,7 +41,7 @@ for _p in (APP_DIR, BUNDLE_DIR):
 import pure_ip_scanner as scanner
 
 APP_TITLE = "PureIP Studio"
-APP_VERSION = "5.8"
+APP_VERSION = "5.9"
 _SCHEME = "http"
 _HOST = "127.0.0.1"
 STUDIO_TOKEN = secrets.token_hex(24)
@@ -1036,9 +1036,11 @@ class StudioController:
                 _, full_prov_keys = scanner.build_temp_mihomo_config(
                     all_subs, profiles_dir, temp_dir, api_port, secret, worker_ports[:1], delay_url
                 )
+                studio_settings = scanner.load_studio_settings(APP_DIR)
                 scanner.generate_aggregate_yaml(
                     yaml_path, full_prov_keys, passed_by_sub_all, delay_url,
                     profiles_dir=profiles_dir, ai_nodes=ai_nodes, media_nodes=media_nodes,
+                    rule_options=studio_settings,
                 )
                 if auto_import:
                     import_res = import_or_update_for_client(yaml_path, client_info)
@@ -1445,11 +1447,13 @@ class StudioController:
                 extra_notes.append(f"AI解锁 {len(ai_nodes)} · 流媒体 {len(media_nodes)}")
             note_suffix = (" · " + " / ".join(extra_notes)) if extra_notes else ""
 
+            studio_settings = scanner.load_studio_settings(APP_DIR)
             if total_passed > 0:
                 self._emit_status(f"正在生成纯净聚合配置（{total_passed} 个纯净节点）...", "preparing")
                 scanner.generate_aggregate_yaml(
                     yaml_path, prov_keys, passed_by_sub, delay_url,
                     profiles_dir=profiles_dir, ai_nodes=ai_nodes, media_nodes=media_nodes,
+                    rule_options=studio_settings,
                 )
                 if auto_import:
                     import_res = import_or_update_for_client(yaml_path, client_info)
@@ -1470,6 +1474,19 @@ class StudioController:
                 "phase": "done", "passed": total_passed, "total": total,
                 "import_result": import_res, "output_yaml": yaml_path, "diff": scan_diff,
             })
+
+            alert_min = int(studio_settings.get("alert_min_passed", 0) or 0)
+            is_alert = alert_min > 0 and total_passed < alert_min
+            if studio_settings.get("toast_notify") or (studio_settings.get("webhook_url") or "").strip():
+                notify_title = (
+                    f"PureIP 节点数告警（仅 {total_passed} 个，低于阈值 {alert_min}）"
+                    if is_alert else f"PureIP 筛选完成（{total_passed}/{total} 通过）"
+                )
+                threading.Thread(
+                    target=scanner.send_scan_notification,
+                    args=(notify_title, final_msg, studio_settings, is_alert),
+                    daemon=True,
+                ).start()
 
         except InterruptedError:
             self._emit_status("扫描已停止", "cancelled")
@@ -1508,7 +1525,7 @@ STUDIO_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>PureIP Studio · v5.6</title>
+<title>PureIP Studio · v5.9</title>
 <style>
   :root, [data-theme="dark"] {
     --bg: #06080D;
@@ -2123,12 +2140,22 @@ STUDIO_HTML = r"""<!DOCTYPE html>
     padding: 10px 12px; font-family: var(--font-mono); font-size: 11px; color: var(--text-2);
     max-height: 112px; overflow-y: auto; white-space: pre-wrap; margin-bottom: 14px;
   }
-  .form-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 16px; }
+  .modal.modal-wide { width: min(640px, 92vw); max-height: 86vh; overflow-y: auto; }
+  .set-sec { margin-bottom: 14px; padding-bottom: 12px; border-bottom: 1px solid var(--hairline); }
+  .set-sec:last-of-type { border-bottom: none; margin-bottom: 10px; padding-bottom: 4px; }
+  .set-sec-h { font-size: 12px; font-weight: 650; color: var(--text); margin-bottom: 8px; display: flex; align-items: center; justify-content: space-between; }
+  .set-hint { font-size: 10.5px; color: var(--text-3); font-weight: 400; }
+  .set-checks { display: flex; flex-wrap: wrap; gap: 14px; margin-bottom: 10px; }
+  .form-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 12px; }
+  .fld { margin-bottom: 8px; }
+  .form-2 .fld { margin-bottom: 0; }
   .fld label { display: block; font-size: 11px; color: var(--text-3); margin-bottom: 5px; }
-  .fld input, .fld select {
-    width: 100%; height: 32px; padding: 0 10px; border: 1px solid var(--hairline);
+  .fld input, .fld select, .fld textarea {
+    width: 100%; padding: 0 10px; border: 1px solid var(--hairline);
     border-radius: 8px; background: var(--surface-elev); color: var(--text); font-size: 12px; outline: none;
   }
+  .fld input, .fld select { height: 32px; }
+  .fld textarea { padding: 7px 10px; min-height: 54px; resize: vertical; font-family: var(--font-mono); font-size: 11.5px; line-height: 1.45; }
   .modal-foot { display: flex; justify-content: flex-end; gap: 8px; }
 
   /* v5.0: 极简自定义滚动条 + 响应式窄屏优化 */
@@ -2323,6 +2350,7 @@ STUDIO_HTML = r"""<!DOCTYPE html>
     </div>
 
     <div class="top-right">
+      <button class="ghost-btn" id="settingsBtn" type="button">配置中心</button>
       <button class="ghost-btn" id="scheduleBtn" type="button">定时任务</button>
       <button class="ghost-btn" id="openFolderBtn" type="button">输出目录</button>
       <button class="ghost-btn ghost-icon" id="kbdHelpBtn" type="button" title="键盘快捷键 (?)">?</button>
@@ -2449,11 +2477,62 @@ STUDIO_HTML = r"""<!DOCTYPE html>
           <option value="strict">严格家宽</option>
         </select>
       </div>
+      <div class="fld">
+        <label>同 IP 去重上限 (0=关)</label>
+        <input id="schDedupIp" type="number" min="0" max="10" value="0" />
+      </div>
     </div>
+    <label class="cfg-check" style="margin-bottom:14px;"><input type="checkbox" id="schProbeUnlock" /> 定时任务启用 AI / 流媒体真实解锁探测</label>
     <div class="modal-foot">
       <button class="ghost-btn" id="schRemoveBtn" type="button" style="color:var(--fail-bright);">删除任务</button>
       <button class="ghost-btn" id="schCloseBtn" type="button">关闭</button>
       <button class="cta-btn" style="min-width:96px;height:32px;" id="schSaveBtn" type="button">保存任务</button>
+    </div>
+  </div>
+</div>
+
+<!-- 配置中心弹窗（v5.9：接口 / 分流规则模板 / 通知与告警） -->
+<div class="modal-mask" id="settingsModal">
+  <div class="modal modal-wide">
+    <div class="modal-h">配置中心 · 接口 / 规则模板 / 通知告警</div>
+
+    <div class="set-sec">
+      <div class="set-sec-h"><span>1. 检测接口（endpoints.json）</span><span class="set-hint">留空则使用默认接口</span></div>
+      <div class="fld"><label>主纯净度 API（Primary API）</label><input id="setPrimaryApi" placeholder="留空则使用默认主检测接口" /></div>
+      <div class="form-2">
+        <div class="fld"><label>备用 API（Fallback API）</label><input id="setFallbackApi" placeholder="留空则使用默认备用接口" /></div>
+        <div class="fld"><label>延迟测速 URL（Delay URL）</label><input id="setDelayUrl" placeholder="留空则使用默认测速地址" /></div>
+      </div>
+    </div>
+
+    <div class="set-sec">
+      <div class="set-sec-h"><span>2. 分流规则与内核选项（写入 PureIP_Aggregate.yaml）</span><span class="set-hint">逗号或换行分隔域名</span></div>
+      <div class="set-checks">
+        <label class="cfg-check"><input type="checkbox" id="setEnableIpv6" /> 启用 IPv6 代理支持</label>
+        <label class="cfg-check"><input type="checkbox" id="setEnableTun" /> 写入内置 TUN 网卡配置块</label>
+      </div>
+      <div class="fld"><label>追加 AI 专属分流域名（走 🤖 AI 专属纯净组）</label><textarea id="setCustomAi" placeholder="例如：perplexity.ai, cursor.sh"></textarea></div>
+      <div class="form-2">
+        <div class="fld"><label>自定义直连域名（DIRECT）</label><textarea id="setCustomDirect" placeholder="例如：internal.company.com"></textarea></div>
+        <div class="fld"><label>自定义强制代理域名（🚀 节点选择）</label><textarea id="setCustomProxy" placeholder="例如：example.org"></textarea></div>
+      </div>
+    </div>
+
+    <div class="set-sec">
+      <div class="set-sec-h"><span>3. 扫描完成通知与低节点告警</span><span class="set-hint">支持飞书 / 企微 / 钉钉 / Bark / Telegram / 通用 JSON</span></div>
+      <div class="form-2">
+        <div class="fld" style="display:flex;align-items:flex-end;padding-bottom:6px;">
+          <label class="cfg-check" style="margin:0;"><input type="checkbox" id="setToastNotify" checked /> 扫描完成弹出 Windows 桌面通知</label>
+        </div>
+        <div class="fld"><label>低节点告警阈值（纯净数 &lt; N 触发告警，0=关）</label><input id="setAlertMin" type="number" min="0" max="999" value="0" /></div>
+      </div>
+      <div class="fld"><label>Webhook 推送地址（留空不推送）</label><input id="setWebhookUrl" placeholder="输入飞书 / 企微 / 钉钉 / Bark / Telegram Webhook 地址" /></div>
+    </div>
+
+    <div class="modal-foot">
+      <button class="ghost-btn" id="setTestNotifyBtn" type="button" style="margin-right:auto;">发送测试通知</button>
+      <button class="ghost-btn" id="setCloseBtn" type="button">关闭</button>
+      <button class="cta-btn" style="min-width:96px;height:32px;" id="setSaveBtn" type="button">保存配置</button>
     </div>
   </div>
 </div>
@@ -3300,6 +3379,8 @@ window.__STUDIO_TOKEN__ = "__STUDIO_TOKEN_PLACEHOLDER__";
         time: $("schTime").value.trim() || "04:00",
         interval: parseInt($("schInterval").value || "1", 10),
         mode: $("schMode").value,
+        dedup_ip: Math.max(0, parseInt($("schDedupIp").value || "0", 10) || 0),
+        probe_unlock: $("schProbeUnlock").checked,
       }),
     });
     const j = await res.json();
@@ -3309,6 +3390,88 @@ window.__STUDIO_TOKEN__ = "__STUDIO_TOKEN_PLACEHOLDER__";
     const res = await fetch("/api/schedule/remove", { method: "POST" });
     const j = await res.json();
     $("scheduleStatusBox").textContent = j.output || "已删除";
+  });
+
+  // v5.9: 配置中心弹窗（接口 / 规则模板 / 通知告警）
+  const settingsModal = $("settingsModal");
+  function _parseDomainLines(txt) {
+    return String(txt || "").split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean);
+  }
+  $("settingsBtn").addEventListener("click", async () => {
+    settingsModal.classList.add("open");
+    try {
+      const res = await fetch("/api/settings");
+      const j = await res.json();
+      const ep = j.endpoints || {};
+      const st = j.settings || {};
+      $("setPrimaryApi").value = ep.primary_api || "";
+      $("setFallbackApi").value = ep.fallback_api || "";
+      $("setDelayUrl").value = ep.delay_url || "";
+      $("setEnableIpv6").checked = !!st.enable_ipv6;
+      $("setEnableTun").checked = !!st.enable_tun;
+      $("setCustomAi").value = (st.custom_ai_domains || []).join("\n");
+      $("setCustomDirect").value = (st.custom_direct_domains || []).join("\n");
+      $("setCustomProxy").value = (st.custom_proxy_domains || []).join("\n");
+      $("setToastNotify").checked = st.toast_notify !== false;
+      $("setAlertMin").value = String(st.alert_min_passed || 0);
+      $("setWebhookUrl").value = st.webhook_url || "";
+    } catch (e) {
+      showToast("读取配置失败：" + e);
+    }
+  });
+  $("setCloseBtn").addEventListener("click", () => settingsModal.classList.remove("open"));
+  settingsModal.addEventListener("click", (e) => {
+    if (e.target === settingsModal) settingsModal.classList.remove("open");
+  });
+  $("setSaveBtn").addEventListener("click", async () => {
+    const payload = {
+      endpoints: {
+        primary_api: $("setPrimaryApi").value.trim(),
+        fallback_api: $("setFallbackApi").value.trim(),
+        delay_url: $("setDelayUrl").value.trim(),
+      },
+      settings: {
+        enable_ipv6: $("setEnableIpv6").checked,
+        enable_tun: $("setEnableTun").checked,
+        custom_ai_domains: _parseDomainLines($("setCustomAi").value),
+        custom_direct_domains: _parseDomainLines($("setCustomDirect").value),
+        custom_proxy_domains: _parseDomainLines($("setCustomProxy").value),
+        toast_notify: $("setToastNotify").checked,
+        alert_min_passed: Math.max(0, parseInt($("setAlertMin").value || "0", 10) || 0),
+        webhook_url: $("setWebhookUrl").value.trim(),
+      },
+    };
+    const res = await fetch("/api/settings/save", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const j = await res.json();
+    if (j.ok) {
+      showToast("配置已保存，将在下次扫描与生成配置时生效");
+      settingsModal.classList.remove("open");
+    } else {
+      showToast("保存失败：" + (j.error || "未知错误"));
+    }
+  });
+  $("setTestNotifyBtn").addEventListener("click", async () => {
+    showToast("正在发送测试通知...");
+    const res = await fetch("/api/notify/test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        toast_notify: $("setToastNotify").checked,
+        webhook_url: $("setWebhookUrl").value.trim(),
+      }),
+    });
+    const j = await res.json();
+    const r = j.result || {};
+    const parts = [];
+    if (r.toast) parts.push("Windows 通知已触发");
+    if ($("setWebhookUrl").value.trim()) {
+      parts.push(r.webhook ? `Webhook 成功 (${r.webhook_detail})` : `Webhook 失败 (${r.webhook_detail})`);
+    }
+    showToast(parts.length ? parts.join(" · ") : "未启用任何通知通道");
   });
 
   // =========================================================================
@@ -4621,6 +4784,7 @@ window.__STUDIO_TOKEN__ = "__STUDIO_TOKEN_PLACEHOLDER__";
       if (kbdModal.classList.contains("open")) { kbdModal.classList.remove("open"); return; }
       if (analyticsModal.classList.contains("open")) { analyticsModal.classList.remove("open"); return; }
       if (exportPop.classList.contains("open")) { exportPop.classList.remove("open"); return; }
+      if ($("settingsModal").classList.contains("open")) { $("settingsModal").classList.remove("open"); return; }
       if ($("scheduleModal").classList.contains("open")) { $("scheduleModal").classList.remove("open"); return; }
       if (detailDrawer.classList.contains("open")) { closeDetailDrawer(); return; }
       if (typing && document.activeElement === $("searchInput")) {
@@ -4878,6 +5042,16 @@ class StudioHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, "health": CONTROLLER.get_health_info()})
             return
 
+        if parsed.path == "/api/settings":
+            dummy = argparse.Namespace(purity_api="", fallback_api="", delay_url="")
+            p_api, f_api, d_url, _ = scanner.load_endpoints(APP_DIR, dummy)
+            self._send_json({
+                "ok": True,
+                "endpoints": {"primary_api": p_api, "fallback_api": f_api, "delay_url": d_url},
+                "settings": scanner.load_studio_settings(APP_DIR),
+            })
+            return
+
         if parsed.path == "/api/schedule/status":
             sio = io.StringIO()
             try:
@@ -4895,6 +5069,37 @@ class StudioHandler(BaseHTTPRequestHandler):
         if not self._check_auth(parsed):
             return
         body = self._read_json()
+
+        if parsed.path == "/api/settings/save":
+            try:
+                ep = body.get("endpoints") or {}
+                st = body.get("settings") or {}
+                saved_ep = scanner.save_endpoints(
+                    APP_DIR,
+                    ep.get("primary_api", ""),
+                    ep.get("fallback_api", ""),
+                    ep.get("delay_url", ""),
+                )
+                saved_st = scanner.save_studio_settings(APP_DIR, st)
+                self._send_json({"ok": True, "endpoints": saved_ep, "settings": saved_st})
+            except Exception as e:
+                self._send_json({"ok": False, "error": str(e)})
+            return
+
+        if parsed.path == "/api/notify/test":
+            cfg = scanner.load_studio_settings(APP_DIR)
+            if "toast_notify" in body:
+                cfg["toast_notify"] = bool(body.get("toast_notify"))
+            if "webhook_url" in body:
+                cfg["webhook_url"] = str(body.get("webhook_url") or "").strip()
+            res = scanner.send_scan_notification(
+                "PureIP Studio 测试通知",
+                "通知通道配置正常，后续扫描完成或触发低节点告警时将自动推送。",
+                settings=cfg,
+                is_alert=False,
+            )
+            self._send_json({"ok": True, "result": res})
+            return
 
         if parsed.path == "/api/cache/clear":
             CONTROLLER.ip_cache.clear()
@@ -4980,6 +5185,8 @@ class StudioHandler(BaseHTTPRequestHandler):
                     interval=int(body.get("interval", 1)),
                     mode=body.get("mode", "standard"),
                     clash_dir=active.get("data_dir") or None,
+                    dedup_ip=max(0, int(body.get("dedup_ip", 0) or 0)),
+                    probe_unlock=bool(body.get("probe_unlock", False)),
                 )
             self._send_json({"ok": bool(ok), "output": sio.getvalue().strip()})
             return

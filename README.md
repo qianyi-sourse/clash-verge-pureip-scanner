@@ -23,7 +23,7 @@
 ### 2. 启动方式（推荐 PureIP Studio）
 仓库已包含默认 `endpoints.json`，克隆或下载后可直接运行：
 
-- **PureIP Studio 桌面应用（推荐）**：双击 `run_pure_ip_studio.bat` 无黑框启动（多客户端自动检测、世界地图实时遥测、IP 缓存、同 IP 去重与历史对比），或运行：
+- **PureIP Studio 桌面应用（推荐）**：双击 `run_pure_ip_studio.bat` 无黑框启动（多客户端自动检测、世界地图实时遥测、IP 缓存、同 IP 去重、AI/流媒体解锁探测、历史 Diff 对比、配置中心与 Webhook 通知告警），或运行：
   ```bash
   python -X utf8 pure_ip_studio.py
   ```

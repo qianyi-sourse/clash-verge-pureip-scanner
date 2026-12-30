@@ -881,8 +881,15 @@ def evaluate_purity(info: dict, mode: str, max_risk: float) -> tuple:
         return False, "机房IP"
 
 
-def generate_aggregate_yaml(output_path: str, prov_keys, passed_by_sub: dict, delay_url: str, profiles_dir: str = "", ai_nodes=None, media_nodes=None):
-    """生成基于 proxy-providers 的动态聚合配置，包含规则模式全外网分流、实测解锁分组、地区分组、自动测速与故障转移。"""
+def generate_aggregate_yaml(output_path: str, prov_keys, passed_by_sub: dict, delay_url: str, profiles_dir: str = "", ai_nodes=None, media_nodes=None, rule_options: dict = None):
+    """生成基于 proxy-providers 的动态聚合配置，包含规则模式全外网分流、实测解锁分组、地区分组、自定义规则、自动测速与故障转移。"""
+    opts = rule_options if isinstance(rule_options, dict) else {}
+    enable_ipv6 = bool(opts.get("enable_ipv6", False))
+    enable_tun = bool(opts.get("enable_tun", False))
+    custom_direct = [d.strip() for d in (opts.get("custom_direct_domains") or []) if d and d.strip()]
+    custom_ai = [d.strip() for d in (opts.get("custom_ai_domains") or []) if d and d.strip()]
+    custom_proxy = [d.strip() for d in (opts.get("custom_proxy_domains") or []) if d and d.strip()]
+
     active_providers = []
     all_passed_prefixed = []
 
@@ -907,7 +914,7 @@ def generate_aggregate_yaml(output_path: str, prov_keys, passed_by_sub: dict, de
         "allow-lan: false",
         "mode: rule",
         "log-level: info",
-        "ipv6: false",
+        f"ipv6: {'true' if enable_ipv6 else 'false'}",
         "geodata-mode: true",
         "unified-delay: true",
         "tcp-concurrent: true",
@@ -935,8 +942,19 @@ def generate_aggregate_yaml(output_path: str, prov_keys, passed_by_sub: dict, de
         "    - Mijia Cloud",
         "    - +.push.apple.com",
         "",
-        "proxy-providers:",
     ]
+    if enable_tun:
+        lines.extend([
+            "tun:",
+            "  enable: true",
+            "  stack: system",
+            "  auto-route: true",
+            "  auto-detect-interface: true",
+            "  dns-hijack:",
+            "    - any:53",
+            "",
+        ])
+    lines.append("proxy-providers:")
 
     active_keys = []
     out_dir = os.path.dirname(os.path.abspath(output_path))
@@ -1084,14 +1102,20 @@ def generate_aggregate_yaml(output_path: str, prov_keys, passed_by_sub: dict, de
             f"    {'exclude-filter' if is_exclude else 'filter'}: {json.dumps(r_pat, ensure_ascii=False)}",
         ])
 
+    custom_direct_lines = [f"  - DOMAIN-SUFFIX,{d},DIRECT" for d in custom_direct]
+    custom_ai_lines = [f"  - DOMAIN-SUFFIX,{d},🤖 AI 服务" for d in custom_ai]
+    custom_proxy_lines = [f"  - DOMAIN-SUFFIX,{d},🚀 节点选择" for d in custom_proxy]
+
     lines.extend([
         "",
         "rules:",
-        "  # 1. 局域网与私有地址直连",
+        "  # 1. 局域网、私有地址与自定义直连",
         "  - GEOSITE,private,DIRECT",
         "  - GEOIP,private,DIRECT,no-resolve",
+    ] + custom_direct_lines + [
         "",
-        "  # 2. AI 服务分流（优先非香港纯净节点）",
+        "  # 2. AI 服务分流（优先实测解锁与非香港纯净节点）",
+    ] + custom_ai_lines + [
         "  - GEOSITE,openai,🤖 AI 服务",
         "  - DOMAIN-SUFFIX,openai.com,🤖 AI 服务",
         "  - DOMAIN-SUFFIX,chatgpt.com,🤖 AI 服务",
@@ -1143,6 +1167,7 @@ def generate_aggregate_yaml(output_path: str, prov_keys, passed_by_sub: dict, de
         "  - GEOSITE,spotify,📺 国际流媒体",
         "",
         "  # 4. 所有常见与非中国外网（放在 CN 规则之前，防止被误判直连）",
+    ] + custom_proxy_lines + [
         "  - GEOSITE,google,🚀 节点选择",
         "  - GEOSITE,github,🚀 节点选择",
         "  - GEOSITE,twitter,🚀 节点选择",
@@ -1162,6 +1187,128 @@ def generate_aggregate_yaml(output_path: str, prov_keys, passed_by_sub: dict, de
     with open(output_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
     return True
+
+
+DEFAULT_STUDIO_SETTINGS = {
+    "enable_ipv6": False,
+    "enable_tun": False,
+    "custom_ai_domains": [],
+    "custom_direct_domains": [],
+    "custom_proxy_domains": [],
+    "webhook_url": "",
+    "toast_notify": True,
+    "alert_min_passed": 0,
+}
+
+
+def load_studio_settings(script_dir: str) -> dict:
+    cfg = dict(DEFAULT_STUDIO_SETTINGS)
+    path = os.path.join(script_dir, "studio_settings.json")
+    if os.path.isfile(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                raw = json.load(f) or {}
+            if isinstance(raw, dict):
+                for k in DEFAULT_STUDIO_SETTINGS:
+                    if k in raw:
+                        cfg[k] = raw[k]
+        except Exception:
+            pass
+    return cfg
+
+
+def save_studio_settings(script_dir: str, data: dict) -> dict:
+    cur = load_studio_settings(script_dir)
+    for k in DEFAULT_STUDIO_SETTINGS:
+        if k in data:
+            cur[k] = data[k]
+    path = os.path.join(script_dir, "studio_settings.json")
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cur, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+    return cur
+
+
+def save_endpoints(script_dir: str, primary_api: str, fallback_api: str, delay_url: str) -> dict:
+    payload = {
+        "primary_api": (primary_api or "").strip(),
+        "fallback_api": (fallback_api or "").strip(),
+        "delay_url": (delay_url or "").strip(),
+    }
+    path = os.path.join(script_dir, "endpoints.json")
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+    return payload
+
+
+def send_windows_toast(title: str, message: str) -> bool:
+    """零第三方依赖发送 Windows 系统通知气泡（后台非阻塞）。"""
+    if os.name != "nt":
+        return False
+    try:
+        t_esc = str(title).replace("'", "''")[:120]
+        m_esc = str(message).replace("'", "''")[:240]
+        ps = (
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$n = New-Object System.Windows.Forms.NotifyIcon; "
+            "$n.Icon = [System.Drawing.SystemIcons]::Information; "
+            "$n.Visible = $true; "
+            f"$n.ShowBalloonTip(5000, '{t_esc}', '{m_esc}', [System.Windows.Forms.ToolTipIcon]::Info); "
+            "Start-Sleep -Seconds 6; $n.Dispose()"
+        )
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        subprocess.Popen(["powershell", "-NoProfile", "-Command", ps], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
+        return True
+    except Exception:
+        return False
+
+
+def send_webhook_notification(webhook_url: str, title: str, message: str, is_alert: bool = False) -> tuple:
+    """自动识别飞书 / 企微 / 钉钉 / Bark / Telegram / 通用 JSON Webhook 并推送结果。"""
+    url = (webhook_url or "").strip()
+    if not url:
+        return False, "未配置 Webhook"
+    prefix = "⚠️ [告警] " if is_alert else "✅ "
+    full_text = f"{prefix}{title}\n{message}"
+    low = url.lower()
+    try:
+        if "api.day.app" in low or "/bark/" in low:
+            q_title = urllib.parse.quote(prefix + title, safe="")
+            q_msg = urllib.parse.quote(message, safe="")
+            sep = "" if url.endswith("/") else "/"
+            req = urllib.request.Request(f"{url}{sep}{q_title}/{q_msg}", method="GET")
+            with urllib.request.urlopen(req, timeout=8.0) as resp:
+                return 200 <= resp.status < 300, f"HTTP {resp.status}"
+        if "open.feishu.cn" in low or "larksuite.com" in low:
+            payload = {"msg_type": "text", "content": {"text": full_text}}
+        elif "qyapi.weixin.qq.com" in low or "oapi.dingtalk.com" in low:
+            payload = {"msgtype": "text", "text": {"content": full_text}}
+        elif "api.telegram.org" in low:
+            payload = {"text": full_text}
+        else:
+            payload = {"title": prefix + title, "message": message, "is_alert": is_alert}
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json; charset=utf-8"}, method="POST")
+        with urllib.request.urlopen(req, timeout=8.0) as resp:
+            return 200 <= resp.status < 300, f"HTTP {resp.status}"
+    except Exception as e:
+        return False, str(e)[:120]
+
+
+def send_scan_notification(title: str, message: str, settings: dict = None, is_alert: bool = False) -> dict:
+    cfg = settings if isinstance(settings, dict) else {}
+    out = {"toast": False, "webhook": False, "webhook_detail": ""}
+    if cfg.get("toast_notify", False):
+        out["toast"] = send_windows_toast(title, message)
+    wh = (cfg.get("webhook_url") or "").strip()
+    if wh:
+        ok, detail = send_webhook_notification(wh, title, message, is_alert=is_alert)
+        out["webhook"] = ok
+        out["webhook_detail"] = detail
+    return out
 
 
 def load_endpoints(script_dir: str, args):
@@ -1367,6 +1514,8 @@ def install_windows_schedule(
     workers: int = 8,
     clash_dir: str = "",
     profile_name: str = "",
+    dedup_ip: int = 0,
+    probe_unlock: bool = False,
 ):
     """通过 Windows 计划任务（schtasks）注册定时后台静默扫描与节点文件更新。"""
     if os.name != "nt":
@@ -1396,6 +1545,10 @@ def install_windows_schedule(
         "--workers",
         str(workers),
     ]
+    if dedup_ip and int(dedup_ip) > 0:
+        cmd_parts.extend(["--dedup-ip", str(int(dedup_ip))])
+    if probe_unlock:
+        cmd_parts.append("--probe-unlock")
     if clash_dir:
         cmd_parts.extend(["--clash-dir", f'"{clash_dir}"'])
     if profile_name:
@@ -1931,10 +2084,21 @@ def main():
         if PRIMARY_API_ERRORS:
             print(f"\n[提示] 主检测源部分请求回退到了备用源，示例原因：{PRIMARY_API_ERRORS[0]}")
 
+        studio_cfg = load_studio_settings(script_dir)
+        min_alert = int(studio_cfg.get("alert_min_passed", 0) or 0)
+        is_low_alert = (min_alert > 0 and total_passed < min_alert) or total_passed == 0
+        if args.silent:
+            send_scan_notification(
+                "PureIP 定时扫描完成" if not is_low_alert else "PureIP 定时扫描告警",
+                f"模式 {args.mode} · 通过 {total_passed}/{len(alive_nodes)} 个纯净节点{unlock_note}",
+                settings=studio_cfg,
+                is_alert=is_low_alert,
+            )
         if total_passed > 0:
             generate_aggregate_yaml(
                 yaml_path, prov_keys, passed_by_sub, delay_url,
                 profiles_dir=profiles_dir, ai_nodes=ai_nodes, media_nodes=media_nodes,
+                rule_options=studio_cfg,
             )
             print(f"\n[完成] 动态聚合配置已生成：{yaml_path}")
             print(f"[完成] 实测明细报告已生成：{csv_path}")
