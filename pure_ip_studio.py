@@ -2335,9 +2335,9 @@ STUDIO_HTML = r"""<!DOCTYPE html>
   }
   .fld input, .fld select { height: 32px; }
   .fld textarea { padding: 7px 10px; min-height: 54px; resize: vertical; font-family: var(--font-mono); font-size: 11.5px; line-height: 1.45; }
-  .modal-foot { display: flex; justify-content: flex-end; gap: 8px; }
+  .modal-foot { display: flex; justify-content: flex-end; align-items: center; gap: 8px; flex-wrap: wrap; }
 
-  /* v5.0: 极简自定义滚动条 + 响应式窄屏优化 */
+  /* v5.0: 极简自定义滚动条 + 多尺寸屏幕响应式适配 */
   ::-webkit-scrollbar { width: 7px; height: 7px; }
   ::-webkit-scrollbar-track { background: transparent; }
   ::-webkit-scrollbar-thumb { background: var(--hairline-strong); border-radius: 99px; }
@@ -2347,6 +2347,22 @@ STUDIO_HTML = r"""<!DOCTYPE html>
     .search-box { width: 170px; }
     .search-box:focus { width: 205px; }
     .legend-row { display: none; }
+    .modal { max-width: calc(100vw - 28px); }
+  }
+  @media (max-width: 900px) {
+    .topbar, .header-bar, header { flex-wrap: wrap; gap: 8px; }
+    .hero-stage { min-height: 340px; }
+    .search-box { width: 140px; }
+    .search-box:focus { width: 170px; }
+    .table-wrap, .tbl-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  }
+  @media (max-width: 640px) {
+    .modal { width: calc(100vw - 24px) !important; max-width: calc(100vw - 24px); max-height: 90vh; overflow-y: auto; padding: 16px; }
+    .modal-foot { justify-content: stretch; }
+    .modal-foot .ghost-btn, .modal-foot .cta-btn { flex: 1 1 auto; min-width: 84px; }
+    .form-2 { grid-template-columns: 1fr; }
+    .hero-stage { min-height: 280px; }
+    .batch-bar { max-width: calc(100vw - 20px); flex-wrap: wrap; justify-content: center; border-radius: 14px; }
   }
 
   /* v5.1: 多选框与底部悬浮批量操作条 */
@@ -2507,7 +2523,7 @@ STUDIO_HTML = r"""<!DOCTYPE html>
               <option value="frankfurt">法兰克福</option>
             </select>
           </div>
-          <label class="cfg-check"><input type="checkbox" id="autoImportChk" checked /> 筛选完成后自动导入/原地更新配置</label>
+          <label class="cfg-check"><input type="checkbox" id="autoImportChk" /> 筛选完成后自动导入/原地更新（不勾选时弹窗询问）</label>
           <label class="cfg-check"><input type="checkbox" id="probeUnlockChk" /> 启用 AI / 流媒体真实解锁检测（仅测纯净节点）</label>
           <label class="cfg-check"><input type="checkbox" id="stabilityChk" /> 稳定性 3 次采样（测抖动、丢包与综合质量分）</label>
           <div class="cfg-row" style="margin-top:2px;">
@@ -2883,6 +2899,20 @@ STUDIO_HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 
+<!-- 筛选完成：是否立即导入确认弹窗 -->
+<div class="modal-mask" id="importPromptModal">
+  <div class="modal" style="width:min(460px, calc(100vw - 28px));">
+    <div class="modal-h">筛选完成 · 是否立即导入？</div>
+    <div id="importPromptSummary" style="font-size:12.5px;color:var(--text-2);line-height:1.6;margin-bottom:10px;"></div>
+    <div class="modal-log" id="importPromptPath" style="margin-bottom:14px;word-break:break-all;font-size:11.5px;min-height:auto;"></div>
+    <div class="modal-foot">
+      <button class="ghost-btn" id="importPromptOpenDirBtn" type="button">打开目录</button>
+      <button class="ghost-btn" id="importPromptSkipBtn" type="button">暂不导入</button>
+      <button class="cta-btn" style="min-width:96px;height:32px;" id="importPromptConfirmBtn" type="button">立即导入</button>
+    </div>
+  </div>
+</div>
+
 <!-- v5.1 悬浮批量操作条 -->
 <div class="batch-bar" id="batchBar">
   <span class="batch-cnt tabular" id="batchCnt">已选 0</span>
@@ -3100,7 +3130,7 @@ window.__STUDIO_TOKEN__ = "__STUDIO_TOKEN_PLACEHOLDER__";
     const subTag = (availableSubs.length > 0 && selectedSubs.size < availableSubs.length)
       ? ` · ${selectedSubs.size}/${availableSubs.length}订阅`
       : "";
-    const imp = $("autoImportChk").checked ? "自动更新" : "仅保存";
+    const imp = $("autoImportChk").checked ? "自动更新" : "完成后询问";
     $("cfgSummary").textContent = `${w} 通道 · ≤${r}${subTag} · ${imp}`;
   }
   ["workersInput", "riskInput", "delayInput", "autoImportChk"].forEach((id) => {
@@ -5783,6 +5813,9 @@ window.__STUDIO_TOKEN__ = "__STUDIO_TOKEN_PLACEHOLDER__";
         renderActiveProbes();
         setScanningUI(false, data.phase || "done");
         updateTimeoutBtn();
+        if (data.phase === "done" && (data.passed || 0) > 0 && !data.import_result && data.output_yaml) {
+          openImportPromptModal(data);
+        }
       }
     };
     es.onerror = () => { es.close(); setTimeout(connectSSE, 1500); };
@@ -6243,6 +6276,73 @@ window.__STUDIO_TOKEN__ = "__STUDIO_TOKEN_PLACEHOLDER__";
       } catch {}
     });
   }
+  // 筛选完成：是否立即导入确认弹窗逻辑
+  const importPromptModal = $("importPromptModal");
+  let lastOutputYamlPath = "";
+  function getParentDir(filePath) {
+    if (!filePath) return "";
+    const idx = Math.max(filePath.lastIndexOf("\\"), filePath.lastIndexOf("/"));
+    return idx >= 0 ? filePath.slice(0, idx) : filePath;
+  }
+  function openImportPromptModal(data) {
+    if (!importPromptModal) return;
+    lastOutputYamlPath = data.output_yaml || "";
+    const passed = data.passed || 0;
+    const total = data.total || 0;
+    const summaryEl = $("importPromptSummary");
+    const pathEl = $("importPromptPath");
+    if (summaryEl) {
+      summaryEl.textContent = `本次筛选共通过 ${passed} / ${total} 个纯净节点，配置文件已生成，是否立即导入当前客户端？`;
+    }
+    if (pathEl) {
+      pathEl.textContent = lastOutputYamlPath;
+    }
+    importPromptModal.classList.add("open");
+  }
+  if ($("importPromptSkipBtn")) {
+    $("importPromptSkipBtn").addEventListener("click", () => {
+      importPromptModal.classList.remove("open");
+      const dir = getParentDir(lastOutputYamlPath);
+      const msg = dir ? `未立即导入 · 已保存在目录：${dir}` : "未立即导入 · 已保存配置文件";
+      statusMsg.textContent = msg;
+      showToast(msg);
+    });
+  }
+  if ($("importPromptOpenDirBtn")) {
+    $("importPromptOpenDirBtn").addEventListener("click", () => {
+      fetch("/api/open-folder", { method: "POST" }).catch(() => {});
+    });
+  }
+  if ($("importPromptConfirmBtn")) {
+    $("importPromptConfirmBtn").addEventListener("click", async () => {
+      const btn = $("importPromptConfirmBtn");
+      const orig = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "导入中...";
+      try {
+        const res = await fetch("/api/import/now", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        });
+        const j = await res.json();
+        if (j.ok && j.import_result) {
+          const m = j.import_result.message || "已导入到当前客户端";
+          statusMsg.textContent = m;
+          showToast(m);
+          importPromptModal.classList.remove("open");
+        } else {
+          showToast(j.error || "导入失败，请检查客户端路径");
+        }
+      } catch {
+        showToast("导入请求失败，请重试");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = orig;
+      }
+    });
+  }
+
   fetch("/api/heartbeat", { method: "POST" }).catch(() => {});
   setInterval(() => fetch("/api/heartbeat", { method: "POST" }).catch(() => {}), 3000);
   window.addEventListener("beforeunload", () => { try { navigator.sendBeacon("/api/bye?token=" + encodeURIComponent(window.__STUDIO_TOKEN__ || ""), ""); } catch {} });
@@ -6509,6 +6609,19 @@ class StudioHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": ok, "error": "" if ok else msg})
             return
 
+        if parsed.path == "/api/import/now":
+            yaml_path = CONTROLLER.state.get("output_yaml") or os.path.join(APP_DIR, "PureIP_Aggregate.yaml")
+            if not os.path.isfile(yaml_path):
+                self._send_json({"ok": False, "error": "未找到可导入的聚合配置文件"})
+                return
+            client_info = CONTROLLER.resolve_active_client()
+            import_res = import_or_update_for_client(yaml_path, client_info)
+            with CONTROLLER.lock:
+                CONTROLLER.state["import_result"] = import_res
+            CONTROLLER._emit_status(import_res.get("message") or "已完成导入", "done")
+            self._send_json({"ok": bool(import_res.get("ok", True)), "import_result": import_res, "output_yaml": yaml_path})
+            return
+
         if parsed.path == "/api/open-folder":
             target = CONTROLLER.state.get("output_yaml", APP_DIR)
             try:
@@ -6566,49 +6679,76 @@ def _find_edge_or_chrome() -> str:
     return shutil.which("msedge") or shutil.which("chrome") or ""
 
 
-def launch_desktop_window(url: str):
-    try:
-        import webview  # type: ignore
-        webview.create_window(APP_TITLE, url, width=1320, height=860, min_size=(1060, 700))
-        webview.start()
-        SHUTDOWN_EVENT.set()
-        return
-    except Exception:
-        pass
-
-    browser = _find_edge_or_chrome()
-    if browser:
-        profile_dir = os.path.join(tempfile.gettempdir(), "PureIP_Studio_EdgeProfile")
-        os.makedirs(profile_dir, exist_ok=True)
+def _create_studio_server(preferred_port: int):
+    """优先绑定固定端口（默认 18888），若已被占用则自动回退到随机空闲端口。"""
+    if preferred_port > 0:
         try:
-            proc = subprocess.Popen([
-                browser,
-                f"--app={url}",
-                f"--user-data-dir={profile_dir}",
-                "--window-size=1320,860",
-                "--no-first-run",
-                "--no-default-browser-check",
-            ])
-            while not SHUTDOWN_EVENT.is_set():
-                if proc.poll() is not None and time.time() - CONTROLLER.last_heartbeat > 4.0:
-                    break
-                time.sleep(0.5)
+            return ThreadingHTTPServer((_HOST, preferred_port), StudioHandler)
+        except OSError:
+            pass
+    return ThreadingHTTPServer((_HOST, 0), StudioHandler)
+
+
+def launch_desktop_window(url: str, ui_mode: str = "tab"):
+    """启动前端界面。
+    - tab（默认，最省内存）：复用系统默认浏览器标签页，不拉起独立浏览器进程组。
+    - app（可选）：保留独立桌面窗口外观，并附加 Edge/Chrome 瘦身参数降低内存占用。
+    """
+    if ui_mode == "app":
+        try:
+            import webview  # type: ignore
+            webview.create_window(APP_TITLE, url, width=1320, height=860, min_size=(1060, 700))
+            webview.start()
+            SHUTDOWN_EVENT.set()
             return
         except Exception:
             pass
 
+        browser = _find_edge_or_chrome()
+        if browser:
+            profile_dir = os.path.join(tempfile.gettempdir(), "PureIP_Studio_EdgeProfile")
+            os.makedirs(profile_dir, exist_ok=True)
+            try:
+                proc = subprocess.Popen([
+                    browser,
+                    f"--app={url}",
+                    f"--user-data-dir={profile_dir}",
+                    "--window-size=1320,860",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--disable-extensions",
+                    "--disable-sync",
+                    "--disable-background-networking",
+                    "--disable-component-update",
+                    "--disable-features=msEdgeSidebarV2,Translate",
+                    "--renderer-process-limit=1",
+                    "--js-flags=--max-old-space-size=128",
+                ])
+                while not SHUTDOWN_EVENT.is_set():
+                    if proc.poll() is not None and time.time() - CONTROLLER.last_heartbeat > 4.0:
+                        break
+                    time.sleep(0.5)
+                return
+            except Exception:
+                pass
+
+    print(f"PureIP Studio running at {url}")
     webbrowser.open(url)
-    while not SHUTDOWN_EVENT.is_set():
-        time.sleep(0.5)
+    try:
+        while not SHUTDOWN_EVENT.is_set():
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        pass
 
 
 def main():
     parser = argparse.ArgumentParser(description="PureIP Studio Desktop App")
     parser.add_argument("--no-browser", action="store_true", help="仅启动本地服务不自动弹窗")
-    parser.add_argument("--port", type=int, default=0, help="指定本地服务端口（默认自动分配）")
+    parser.add_argument("--port", type=int, default=18888, help="指定本地服务端口（默认 18888，占用时自动分配）")
+    parser.add_argument("--ui", choices=("tab", "app"), default="tab", help="界面模式：tab 复用默认浏览器最省内存（默认），app 独立瘦身窗口")
     args = parser.parse_args()
 
-    server = ThreadingHTTPServer((_HOST, args.port), StudioHandler)
+    server = _create_studio_server(args.port)
     port = server.server_address[1]
     url = f"{_SCHEME}://{_HOST}:{port}/"
 
@@ -6623,7 +6763,7 @@ def main():
         except KeyboardInterrupt:
             pass
     else:
-        launch_desktop_window(url)
+        launch_desktop_window(url, ui_mode=args.ui)
 
     server.shutdown()
     server.server_close()
